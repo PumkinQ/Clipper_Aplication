@@ -15,3 +15,6 @@ librosa>=0.10.1
 
 # Word-level auto captions (faster-whisper / CTranslate2)
 faster-whisper>=1.0.3
+
+# Reading embedded font family names from backend/fonts/*.ttf|otf
+fonttools>=4.50.0

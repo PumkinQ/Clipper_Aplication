@@ -11,9 +11,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from config import ensure_directories
-from routers import clips, jobs, projects, system
+from routers import captions, clips, exports, fonts, jobs, projects, system
 
-API_VERSION = "0.1.0"
+API_VERSION = "0.2.0"
 
 
 @asynccontextmanager
@@ -40,9 +40,12 @@ app.add_middleware(
 )
 
 app.include_router(system.router)
+app.include_router(fonts.router)
 app.include_router(jobs.router)
 app.include_router(projects.router)
 app.include_router(clips.router)
+app.include_router(captions.router)
+app.include_router(exports.router)
 
 
 @app.get("/")

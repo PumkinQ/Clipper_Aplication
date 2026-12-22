@@ -282,14 +282,20 @@ def extract_analysis_audio(
     sample_rate: int = 16000,
     on_progress: Callable[[float, str], None] | None = None,
     duration: float | None = None,
+    start: float | None = None,
+    clip_duration: float | None = None,
 ) -> Path:
-    """Decode any media file to mono 16-bit PCM WAV for analysis."""
+    """Decode any media file (or a time slice of it) to mono 16-bit PCM WAV for analysis."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_suffix(".tmp.wav")
-    args = [
-        "-i",
-        str(source),
+    args: list[str] = []
+    if start is not None and start > 0:
+        args += ["-ss", f"{float(start):.3f}"]
+    args += ["-i", str(source)]
+    if clip_duration is not None and clip_duration > 0:
+        args += ["-t", f"{float(clip_duration):.3f}"]
+    args += [
         "-vn",
         "-ac",
         "1",
@@ -300,7 +306,12 @@ def extract_analysis_audio(
         str(tmp),
     ]
     try:
-        run_ffmpeg_with_progress(args, total_duration=duration, on_progress=on_progress, timeout=1800)
+        run_ffmpeg_with_progress(
+            args,
+            total_duration=clip_duration if clip_duration else duration,
+            on_progress=on_progress,
+            timeout=1800,
+        )
         os.replace(tmp, destination)
     except Exception:
         if tmp.exists():
