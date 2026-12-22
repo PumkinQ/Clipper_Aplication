@@ -5,10 +5,22 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
 
 from services.media import find_binary
 
 ProgressCallback = Callable[[float, str], None]
+
+_YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+}
+_YOUTU_BE_HOSTS = {"youtu.be", "www.youtu.be"}
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,}$")
 
 
 class DownloadError(RuntimeError):
@@ -20,6 +32,41 @@ def validate_url(url: str) -> str:
     if not re.match(r"^https?://", url, re.IGNORECASE):
         raise DownloadError("Please enter a valid http(s) URL.")
     return url
+
+
+def normalize_video_url(url: str) -> str:
+    """Normalize YouTube share/live URLs to a canonical watch URL.
+
+    ``youtube.com/live/<id>``, ``youtube.com/shorts/<id>``, ``youtu.be/<id>``
+    and ``/embed/<id>`` all point at the same video, but yt-dlp and YouTube
+    behave more consistently when they are expressed as
+    ``https://www.youtube.com/watch?v=<id>`` (especially for finished
+    livestream replays, which YouTube can otherwise try to treat as live).
+    Non-YouTube URLs are returned unchanged.
+    """
+    url = validate_url(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return url
+    host = (parsed.hostname or "").lower()
+    parts = [part for part in parsed.path.split("/") if part]
+    video_id: str | None = None
+    if host in _YOUTU_BE_HOSTS and parts:
+        video_id = parts[0]
+    elif host in _YOUTUBE_HOSTS:
+        if len(parts) >= 2 and parts[0].lower() in {"live", "shorts", "embed", "v"}:
+            video_id = parts[1]
+        elif len(parts) == 1 and parts[0].lower() == "live":
+            video_id = None
+    if not video_id or not _VIDEO_ID_RE.match(video_id):
+        return url
+    query = parse_qs(parsed.query)
+    time_value = (query.get("t") or query.get("start") or [""])[0]
+    canonical = f"https://www.youtube.com/watch?v={video_id}"
+    if time_value and re.match(r"^\d+(\.\d+)?s?$", time_value):
+        canonical += f"&t={time_value}"
+    return canonical
 
 
 def _ydl_base_options() -> dict[str, Any]:
@@ -104,11 +151,22 @@ def _first_entry(info: dict[str, Any]) -> dict[str, Any]:
 
 
 def fetch_youtube_info(url: str) -> dict[str, Any]:
-    """Fetch metadata + heatmap without downloading."""
-    url = validate_url(url)
+    """Fetch metadata + heatmap without downloading (safe for preview)."""
+    url = normalize_video_url(url)
     yt_dlp = _import_ytdlp()
     options = _ydl_base_options()
-    options.update({"skip_download": True, "logger": _SilentLogger()})
+    # Previews should fail quickly instead of retrying for minutes.
+    options.update(
+        {
+            "skip_download": True,
+            "logger": _SilentLogger(),
+            "retries": 1,
+            "fragment_retries": 1,
+            "extractor_retries": 1,
+            "socket_timeout": 15,
+            "noplaylist": True,
+        }
+    )
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
             raw = ydl.extract_info(url, download=False)
@@ -119,10 +177,16 @@ def fetch_youtube_info(url: str) -> dict[str, Any]:
     info = _first_entry(raw)
     live_status = info.get("live_status")
     if info.get("is_live") or live_status in {"is_live", "is_upcoming"}:
-        raise DownloadError("This URL is an active or upcoming live stream. Use a finished VOD/replay URL instead.")
+        if live_status == "is_upcoming" or info.get("live_status") == "is_upcoming":
+            raise DownloadError("This stream has not started yet. Preview works on finished videos or livestream replays.")
+        raise DownloadError(
+            "This URL is an active live stream. Stop the stream and use the finished replay/VOD URL instead."
+        )
     duration = _safe_float(info.get("duration"))
     if duration <= 0:
-        raise DownloadError("Could not determine the video duration. Make sure this is a finished VOD or regular video.")
+        raise DownloadError(
+            "Could not determine the video duration. Make sure this is a finished VOD or regular video."
+        )
     return {
         "id": info.get("id"),
         "title": (info.get("title") or "YouTube video").strip(),
@@ -147,10 +211,18 @@ def _safe_float(value: Any) -> float:
 def _short_error(exc: Exception) -> str:
     message = str(exc).replace("\n", " ").strip()
     message = re.sub(r"\x1b\[[0-9;]*m", "", message)
-    if "Sign in to confirm" in message or "bot" in message.lower():
+    message = re.sub(r"^ERROR:\s*", "", message, flags=re.IGNORECASE)
+    lowered = message.lower()
+    if "sign in to confirm" in lowered or "not a bot" in lowered:
         return "YouTube asked for sign-in verification (bot check). Try again later or use a local file."
-    if "Video unavailable" in message:
+    if "video unavailable" in lowered:
         return "Video unavailable (private, removed or region locked)."
+    if "live event will begin" in lowered or "premieres in" in lowered:
+        return "This stream has not started yet. Use a finished video or livestream replay."
+    if "this live event" in lowered or "is live" in lowered or "live stream" in lowered:
+        return "This is an active live stream. Use the finished replay/VOD URL instead."
+    if "unsupported url" in lowered:
+        return "Unsupported URL. Paste a YouTube video, Shorts or livestream replay link."
     return message[:400] or exc.__class__.__name__
 
 
@@ -202,7 +274,7 @@ def download_youtube_video(
     on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Download a YouTube/livestream VOD as an mp4 (video + audio) into ``output_dir``."""
-    url = validate_url(url)
+    url = normalize_video_url(url)
     yt_dlp = _import_ytdlp()
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -253,7 +325,7 @@ def download_audio_only(
     filename: str = "audio_only",
 ) -> Path:
     """Download only the best audio stream (fast path when only analysis is needed)."""
-    url = validate_url(url)
+    url = normalize_video_url(url)
     yt_dlp = _import_ytdlp()
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -288,7 +360,7 @@ def download_section(
     filename: str = "section",
 ) -> Path:
     """Download only a ``[start, end]`` section of a video (yt-dlp download_ranges)."""
-    url = validate_url(url)
+    url = normalize_video_url(url)
     if end <= start or start < 0:
         raise DownloadError("Invalid section range.")
     yt_dlp = _import_ytdlp()

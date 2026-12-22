@@ -2,16 +2,16 @@
 
 Turn long videos and livestream VODs into ready-to-upload clips — automatically find the highlights, transcribe them word-by-word, style the captions and render finished MP4s for YouTube, Shorts, Reels or TikTok.
 
-Everything runs locally on your machine: a **FastAPI** backend does the downloading, analysis, transcription and FFmpeg rendering, and a **Next.js** frontend provides the editor UI. No cloud rendering, no accounts, no uploads to third parties — only YouTube downloads talk to the internet, and faster-whisper models are downloaded once on first use.
+Everything runs locally on your machine: a **FastAPI** backend does the downloading, analysis, transcription and FFmpeg rendering, and a **Next.js** frontend provides the editor UI. On Windows you can launch it as a native **desktop app** (Electron) — no browser or terminal required. No cloud rendering, no accounts, no uploads to third parties — only YouTube downloads talk to the internet, and faster-whisper models are downloaded once on first use.
 
 ---
 
 ## Features
 
 - **Three ways to add a video**
-  - **YouTube / VOD URLs** via `yt-dlp` (best MP4 up to 1080p), with a preview of title, channel, duration and the YouTube *Most replayed* heatmap.
+  - **YouTube / VOD URLs** via `yt-dlp` (best MP4 up to 1080p), with a preview of title, channel, duration and the YouTube *Most replayed* heatmap. Share links (`youtu.be/...`, `/live/...`, `/shorts/...`) are normalized to canonical watch URLs; active live streams are rejected with a clear message — use the finished replay/VOD URL.
   - **File upload** into the local workspace.
-  - **Local path** referenced in place (your original file is never copied or modified).
+  - **Local path** referenced in place (your original file is never copied or modified). In the desktop app a native **Browse Video File…** picker fills the exact path.
 - **Highlight detection** combining audio energy spikes with an optional YouTube heatmap — sensitivity, pre/post padding, minimum duration, minimum gap and max clips are adjustable; re-detect at any time.
 - **Clip editing** — include/exclude clips, rename, trim with time inputs or *Start here / End here* buttons, drag clip edges on the waveform, and add custom clips from free gaps in the source.
 - **Word-level captions** with faster-whisper (tiny / base / small / medium, language auto-detect or forced, optional voice activity detection). Captions are editable line-by-line with start/end times; changes re-sync word highlight timings.
@@ -23,6 +23,7 @@ Everything runs locally on your machine: a **FastAPI** backend does the download
   - Fade in / fade out and merged-compilation transitions: hard cut, fade, dissolve, wipe left/right, slide up, zoom in and pixelize.
   - Burned-in `.ass` subtitles using custom fonts dropped into `backend/fonts/`.
   - CPU (`libx264`) or NVIDIA GPU (`h264_nvenc` + CUDA Whisper) with automatic fallback to CPU.
+- **Native desktop app (Windows)** — Electron splash screen, auto-started FastAPI backend and embedded Next.js UI, native file picker, log viewer on startup failure and automatic process-tree shutdown. Also buildable as a portable `.exe` or installer.
 - **Export history** with download links, metadata, open-folder shortcut and file deletion.
 - **Hardware toggle** (Auto / CPU / CUDA) in the UI with live status in the system bar, persisted in `backend/config.json`.
 
@@ -32,9 +33,9 @@ Everything runs locally on your machine: a **FastAPI** backend does the download
 
 | Component | Requirement |
 | --- | --- |
-| OS | Windows 10/11 (one-click `start.bat`); macOS/Linux work with the manual setup |
-| Python | 3.10 or newer (tested on 3.11) |
-| Node.js | 20 LTS or newer (tested on 22) with npm |
+| OS | Windows 10/11 (desktop app + one-click `start.bat`); macOS/Linux work with the manual setup |
+| Python | 3.10 or newer (tested on 3.11) with `backend/requirements.txt` installed |
+| Node.js | 20 LTS or newer (tested on 22) with npm — needed for the source launchers/dev builds (a packaged installer bundles Electron and the standalone UI) |
 | FFmpeg | `ffmpeg` **and** `ffprobe` with `libx264`, `aac`, the `ass` filter and `xfade` (standard full builds include all of these) |
 | GPU (optional) | NVIDIA GPU + recent driver for CUDA Whisper and `h264_nvenc`; the app runs fully on CPU without one |
 | Disk / network | A few hundred MB for faster-whisper models on first transcription; internet access for YouTube downloads and model downloads |
@@ -43,7 +44,59 @@ FFmpeg is **not** bundled — see [FFmpeg setup](#ffmpeg-setup).
 
 ---
 
-## Quick start (Windows)
+## Desktop app (Windows, recommended)
+
+The Electron wrapper starts everything for you in a single native window — no browser tab or console windows to manage.
+
+### One-click launch from source
+
+1. Install **Python 3.10+** with the backend dependencies (`pip install -r backend/requirements.txt`), **Node.js 20+** and **FFmpeg** (see [FFmpeg setup](#ffmpeg-setup)).
+2. Double-click **`Launch Clipper.vbs`** for a silent, windowless launch, or **`Launch Clipper.bat`** to see first-run setup progress. The first run installs the Electron runtime (`npm install` in the repo root) and builds the standalone Next.js frontend automatically.
+3. A dark **“Starting Clipper Engine…”** splash appears while Electron:
+   - finds a usable Python (`CLIPPER_PYTHON`, `backend/venv/Scripts/python.exe`, `backend/.venv`, repo `.venv`, then system `python` / `python3`),
+   - starts `uvicorn main:app --host 127.0.0.1 --port 8000` (or reuses an already-running Clipper backend on port 8000),
+   - polls `http://127.0.0.1:8000/api/system/hardware`,
+   - starts the bundled standalone Next.js server on the first free port from `3000`.
+4. The main window (`1400×900`, dark theme) opens with the full UI; the **Local path** tab gets a native **Browse Video File…** button.
+
+Close the window to quit — Electron terminates the backend, frontend and any child `ffmpeg` / `yt-dlp` processes. Startup failures stay on the splash screen with the error, the last log lines, and **View logs** / **Open log folder** buttons.
+
+```bat
+"Launch Clipper.bat"             :: launch with console setup output
+"Launch Clipper.bat" --silent    :: silent launch (used by Launch Clipper.vbs)
+"Launch Clipper.bat" --rebuild   :: force a standalone frontend rebuild first
+"Launch Clipper.vbs"             :: fully windowless launch
+npm run desktop                  :: run Electron directly from a terminal
+```
+
+Logs are written to **`backend/logs/app.log`** in source mode. Set `CLIPPER_PYTHON` to use a specific Python interpreter. If port 8000 is occupied by something other than a Clipper backend, the splash screen reports it instead of killing the other program.
+
+### Build a portable `.exe` / installer
+
+```powershell
+npm install                 # root Electron + electron-builder dependencies
+npm run build:desktop       # builds standalone frontend + NSIS installer & portable .exe in dist/
+npm run build:desktop:portable  # portable .exe only
+npm run build:desktop:dir   # unpacked dist/win-unpacked/ for quick testing
+```
+
+Artifacts written to `dist/`:
+
+- `dist/Clipper-Aplication-0.3.0-portable.exe` — single-file portable app.
+- `dist/Clipper-Aplication-Setup-0.3.0.exe` — NSIS installer with Start Menu/Desktop shortcuts.
+
+Packaged builds bundle the backend source and the standalone frontend, but still use your installed **Python + `backend/requirements.txt`** and **FFmpeg**. User data (config, workspace, exports, models, fonts, logs) is stored under **`%APPDATA%\Clipper Aplication\backend\`**, with logs at `%APPDATA%\Clipper Aplication\backend\logs\app.log`.
+
+### YouTube preview fixes
+
+- Metadata preview runs `yt-dlp` in a worker thread (`asyncio.to_thread`) with a hard 55 s timeout, so a slow lookup never blocks the rest of the API.
+- The Next.js proxy timeout is raised to 180 s and the client uses longer timeouts (75 s preview, 60 s download start) with distinct messages for network failures, timeouts and real backend/YouTube errors. Preview detail errors (unsupported URL, active live stream, bot check) are shown exactly as returned.
+- `youtube.com/live/<id>`, `/shorts/<id>`, `/embed/<id>`, `/v/<id>` and `youtu.be/<id>` links are normalized to `https://www.youtube.com/watch?v=<id>` (preserving `t`), and metadata is extracted with `skip_download` — no video is downloaded until you create the project.
+- Active/upcoming live streams cannot be previewed; wait for the stream to finish and paste the replay/VOD URL.
+
+---
+
+## Browser quick start (Windows)
 
 From Explorer, double-click **`start.bat`** (or run it from a terminal). The launcher:
 
@@ -200,9 +253,15 @@ Runtime configuration lives in **`backend/config.json`** (created on first chang
 | `whisper_language` | `"auto"` | Default transcription language |
 | `ffmpeg_path` / `ffprobe_path` / `ytdlp_path` | `""` | Explicit binary locations (empty = auto-detect) |
 
-Environment variables: `FFMPEG_PATH`, `FFPROBE_PATH`, `YTDLP_PATH` (backend binaries) and `BACKEND_URL` (frontend build/start, default `http://127.0.0.1:8000`).
+Environment variables:
+
+- Backend binaries: `FFMPEG_PATH`, `FFPROBE_PATH`, `YTDLP_PATH`.
+- Frontend: `BACKEND_URL` (rewrite destination, default `http://127.0.0.1:8000`), `CLIPPER_STANDALONE=1` (build as standalone server; used by `npm run build:standalone`).
+- Desktop: `CLIPPER_PYTHON` (explicit Python interpreter), `CLIPPER_DATA_DIR` (relocates config/workspace/exports/models/logs; the packaged app sets this to `%APPDATA%\Clipper Aplication\backend`), `CLIPPER_FONTS_DIR`, `CLIPPER_LOGS_DIR`.
 
 ### Local data locations
+
+Default (source/browser) locations; packaged desktop builds use the same layout under `%APPDATA%\Clipper Aplication\backend\`:
 
 | Path | Contents | Git |
 | --- | --- | --- |
@@ -210,8 +269,10 @@ Environment variables: `FFMPEG_PATH`, `FFPROBE_PATH`, `YTDLP_PATH` (backend bina
 | `backend/exports/<project_id>/` | Rendered MP4s + export manifest | ignored |
 | `backend/models/` | Downloaded faster-whisper models | ignored |
 | `backend/fonts/` | Your custom caption fonts | ignored (except README/.gitkeep) |
+| `backend/logs/app.log` | Desktop wrapper + backend/frontend process logs | ignored |
 | `backend/config.json` | Hardware & encoder settings | ignored |
 | `frontend/.next/`, `frontend/node_modules/` | Frontend build output and dependencies | ignored |
+| `dist/`, `node_modules/` (root) | Electron build artifacts and desktop dependencies | ignored |
 
 ---
 
@@ -250,15 +311,24 @@ curl -X POST http://127.0.0.1:8000/api/projects/local `
 
 ```text
 Clipper_Aplication/
-├── start.bat                     Windows one-click launcher
+├── Launch Clipper.vbs            Silent one-click desktop launcher (windowless)
+├── Launch Clipper.bat            Desktop launcher with first-run setup output
+├── package.json                  Electron + electron-builder config, desktop scripts
+├── desktop/                      Electron wrapper
+│   ├── main.js                   Backend/frontend lifecycle, splash, native window, IPC, shutdown
+│   ├── preload.js                Safe contextBridge API (window.clipperDesktop)
+│   ├── splash.html               Dark startup / error / log screen
+│   ├── icon.png                  App icon
+│   └── scripts/ensure-electron.cjs  Downloads the Electron runtime after npm install
+├── start.bat                     Browser-mode one-click launcher
 ├── backend/                      FastAPI backend
 │   ├── main.py                   App entrypoint, CORS, routers
-│   ├── config.py                 Config + well-known paths
+│   ├── config.py                 Config + env-overridable data paths
 │   ├── requirements.txt          Python dependencies
 │   ├── routers/                  HTTP endpoints (projects, clips, captions, exports, fonts, jobs, system)
 │   ├── services/
 │   │   ├── ingest.py             Project ingestion pipelines
-│   │   ├── downloader.py         yt-dlp wrapper + YouTube metadata/heatmap
+│   │   ├── downloader.py         yt-dlp wrapper + URL normalization + YouTube metadata/heatmap
 │   │   ├── media.py              ffmpeg/ffprobe/yt-dlp discovery & helpers
 │   │   ├── hardware.py           Hardware detection, CUDA/NVENC resolution
 │   │   ├── detector.py           Audio spike + heatmap highlight detection
@@ -272,13 +342,15 @@ Clipper_Aplication/
 │   ├── fonts/                    Drop custom .ttf/.otf fonts here
 │   ├── workspace/                Runtime project data (git-ignored)
 │   ├── exports/                  Rendered clips (git-ignored)
+│   ├── logs/                     Desktop logs, app.log (git-ignored)
 │   └── models/                   faster-whisper models (git-ignored)
 └── frontend/                     Next.js App Router UI (TypeScript + Tailwind CSS)
+    ├── scripts/build-standalone.mjs  Standalone server build + static asset copy
     └── src/
         ├── app/                  Home page, /editor/[projectId], layout, styles
         ├── components/           Editor, Preview, Timeline, ClipList, CaptionsPanel, StylePanel, ExportModal, …
         ├── hooks/                localStorage state, hardware polling, element size
-        └── lib/                  Typed API client, types, defaults, caption chunking, formatting
+        └── lib/                  Typed API client, types, defaults, caption chunking, desktop bridge
 ```
 
 ---
@@ -287,11 +359,14 @@ Clipper_Aplication/
 
 - **“ffmpeg was not found” / export or ingest fails immediately** — install FFmpeg (full build) and confirm `ffmpeg -version` and `ffprobe -version` work, or set `FFMPEG_PATH` / `FFPROBE_PATH` (or `backend/config.json`). Check `GET /api/system/hardware` for `available: true`, `encoders.libx264: true`, `filters.ass: true`.
 - **System bar says FFmpeg is available but captions are missing in the export** — the FFmpeg build likely lacks the `ass` filter (libass). Use a full build from gyan.dev or your package manager's full variant.
-- **YouTube preview or download fails** — YouTube changes frequently; update `yt-dlp` (`pip install -U yt-dlp` inside the active environment) and retry. Age-restricted, private or region-locked videos may require cookies/sign-in and are not supported out of the box.
-- **First transcription takes a long time** — faster-whisper downloads the selected model into `backend/models/` on first use. Start with `tiny` or `base`; later runs load from disk.
+- **YouTube preview or download fails** — YouTube changes frequently; update `yt-dlp` (`pip install -U yt-dlp` inside the active environment) and retry. Age-restricted, private or region-locked videos may require cookies/sign-in and are not supported out of the box. Active/upcoming live streams are rejected on purpose (`This URL is an active live stream...`) — wait for the stream to end and use the replay/VOD URL; `/live/<id>`, `/shorts/<id>` and `youtu.be/<id>` links are normalized automatically.
+- **Desktop splash shows “No usable Python environment found”** — the packaged app and launchers do not bundle Python. Install Python 3.10+, run `pip install -r backend/requirements.txt`, or create a venv at `backend/venv` (source) / `%APPDATA%\Clipper Aplication\venv` (packaged), or point `CLIPPER_PYTHON` at a working interpreter. The splash's **View logs** button opens `backend/logs/app.log` (`%APPDATA%\Clipper Aplication\backend\logs\app.log` for packaged builds).
+- **Desktop app says port 8000 is already in use** — another program (not a healthy Clipper backend) owns port 8000. Close it and relaunch; the splash screen will not kill unrelated processes.
+- **Electron window is blank or frontend fails to start** — check `backend/logs/app.log` for Next.js output, delete `frontend/.next` and run `"Launch Clipper.bat" --rebuild` (source mode), or rebuild the installer with `npm run build:desktop`. In packaged builds, make sure the extracted `resources/frontend-next/standalone/node_modules` folder exists (the installer includes it).
+- **First transcription takes a long time** — faster-whisper downloads the selected model into `backend/models/` (`%APPDATA%\Clipper Aplication\backend\models\` when packaged) on first use. Start with `tiny` or `base`; later runs load from disk.
 - **CUDA mode selected but the system bar shows GPU unavailable** — no NVIDIA GPU/driver was detected (`nvidia-smi`). The backend falls back to CPU automatically; for CUDA Whisper make sure the CUDA runtime libraries required by CTranslate2 (cuBLAS/cuDNN) are installed, or keep `Auto`/`CPU`.
 - **Font in the Style tab renders as a fallback in the export** — use a static `.ttf`/`.otf` whose real family name is selected in the picker, place it in `backend/fonts/`, and press the refresh icon. Variable fonts may not resolve in libass.
-- **Port already in use (8000 / 3000)** — otherwise stop the process using it, or start the backend/frontend manually on different ports (`uvicorn ... --port 8001`, `npm run start -- -p 3001`) and set `BACKEND_URL` accordingly.
+- **Port already in use (8000 / 3000)** — stop the process using it, or start the backend/frontend manually on different ports (`uvicorn ... --port 8001`, `npm run start -- -p 3001`) and set `BACKEND_URL` accordingly. The desktop wrapper picks the first free port from 3000 for its own frontend server automatically.
 - **Frontend loads but API calls fail** — make sure the backend is reachable at `http://127.0.0.1:8000/api/health`. When running the frontend from a different machine/browser, set `BACKEND_URL` and rebuild, and adjust CORS if needed.
 - **“Could not delete file” when deleting an export** — on Windows a file cannot be deleted while another program (or an active browser download) is still reading it. Wait for the download to finish/close the preview and try again.
 - **Trim inputs revert instead of saving** — clips must be at least 0.5 s long, stay inside the source duration and must not overlap another clip. The UI shows a warning explaining why the change was rejected.
@@ -305,5 +380,6 @@ After setup, a quick end-to-end check:
 
 1. `GET http://127.0.0.1:8000/api/health` → `{"status":"ok", ...}`.
 2. `GET http://127.0.0.1:8000/api/system/hardware` → FFmpeg, ffprobe and yt-dlp available; effective encoder `libx264` or `h264_nvenc`.
-3. Open `http://127.0.0.1:3000` → system bar shows tools, no console errors.
-4. Add a local video, wait for the editor, click **Detect highlights**, **Transcribe**, review **Captions**, tweak **Style**, then **Export** and download the MP4 from the history list.
+3. Open `http://127.0.0.1:3000` (browser mode) or launch **`Launch Clipper.vbs`** (desktop mode) → system bar shows tools, no console errors.
+4. Desktop mode only: the splash changes to the native window, the **Local path** tab shows **Browse Video File…** and fills the exact selected path, YouTube **Preview** returns metadata/heatmap (or a real backend error, never “Cannot reach the backend API”), and closing the window stops Python, the frontend server and any child processes.
+5. Add a local video, wait for the editor, click **Detect highlights**, **Transcribe**, review **Captions**, tweak **Style**, then **Export** and download the MP4 from the history list.

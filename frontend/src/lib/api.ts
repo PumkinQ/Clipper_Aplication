@@ -25,10 +25,13 @@ import type {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** True for transport failures (server unreachable, timeout, connection reset). */
+  network: boolean;
+  constructor(message: string, status: number, network = false) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.network = network;
   }
 }
 
@@ -54,21 +57,64 @@ function extractDetail(data: unknown, fallback: string): string {
   return fallback;
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const isForm = typeof FormData !== "undefined" && options.body instanceof FormData;
+type RequestOptions = RequestInit & { timeoutMs?: number };
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { timeoutMs, signal: externalSignal, ...init } = options;
+  const isForm = typeof FormData !== "undefined" && init.body instanceof FormData;
   const headers: Record<string, string> = {
-    ...(options.body && !isForm ? { "Content-Type": "application/json" } : {}),
-    ...((options.headers as Record<string, string> | undefined) || {}),
+    ...(init.body && !isForm ? { "Content-Type": "application/json" } : {}),
+    ...((init.headers as Record<string, string> | undefined) || {}),
   };
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (timeoutMs && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+  const forwardAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", forwardAbort, { once: true });
+  }
+
   let response: Response;
   try {
-    response = await fetch(path, { ...options, headers, cache: "no-store" });
-  } catch {
+    response = await fetch(path, {
+      ...init,
+      headers,
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      const seconds = Math.round((timeoutMs ?? 0) / 1000);
+      throw new ApiError(
+        `Request timed out after ${seconds} seconds. The backend is busy or yt-dlp took too long — check the log (backend/logs/app.log) or try again.`,
+        0,
+        true,
+      );
+    }
+    if (externalSignal?.aborted) {
+      throw new ApiError("Request was cancelled.", 0, true);
+    }
+    // The fetch API throws TypeError ("Failed to fetch") only for transport errors.
+    // Read the body text safely; it may be empty for connection resets.
+    const reason = err instanceof Error && err.message ? `: ${err.message}` : "";
     throw new ApiError(
-      "Cannot reach the backend API. Make sure the FastAPI server is running on http://127.0.0.1:8000.",
+      `Cannot reach the backend API${reason}. Make sure the FastAPI server is running on http://127.0.0.1:8000.`,
       0,
+      true,
     );
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", forwardAbort);
   }
+
   const text = await response.text();
   let data: unknown = null;
   if (text) {
@@ -79,7 +125,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     }
   }
   if (!response.ok) {
-    throw new ApiError(extractDetail(data, `Request failed (${response.status})`), response.status);
+    const fallback =
+      response.status >= 500
+        ? `Backend error (${response.status}). Check backend/logs/app.log for details.`
+        : `Request failed (${response.status})`;
+    throw new ApiError(extractDetail(data, fallback), response.status);
   }
   return data as T;
 }
@@ -153,10 +203,16 @@ export function deleteProject(projectId: string): Promise<{ deleted: boolean; id
   });
 }
 
+// yt-dlp metadata extraction can take tens of seconds for long livestream VODs.
+// The backend caps the request at 55s, so allow a little extra on the client.
+export const YOUTUBE_PREVIEW_TIMEOUT_MS = 75_000;
+export const YOUTUBE_DOWNLOAD_START_TIMEOUT_MS = 60_000;
+
 export function getYoutubeInfo(url: string): Promise<YoutubeInfo> {
   return request<YoutubeInfo>("/api/projects/youtube/info", {
     method: "POST",
     body: JSON.stringify({ url }),
+    timeoutMs: YOUTUBE_PREVIEW_TIMEOUT_MS,
   });
 }
 
@@ -164,6 +220,7 @@ export function createFromYoutube(url: string): Promise<JobAccepted> {
   return request<JobAccepted>("/api/projects/youtube", {
     method: "POST",
     body: JSON.stringify({ url }),
+    timeoutMs: YOUTUBE_DOWNLOAD_START_TIMEOUT_MS,
   });
 }
 

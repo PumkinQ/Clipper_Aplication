@@ -1,6 +1,7 @@
 """Project ingestion, metadata, video streaming (HTTP Range) and waveform endpoints."""
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import re
 import shutil
@@ -189,17 +190,37 @@ def remove_project(project_id: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------- YouTube
+# yt-dlp metadata extraction is network-bound and can take a while (especially
+# for long livestream VODs), so it runs in a worker thread with a hard timeout
+# instead of blocking the event loop.
+YOUTUBE_INFO_TIMEOUT = 55.0
+
+
 @router.post("/youtube/info")
-def youtube_info(payload: YouTubeRequest) -> dict[str, Any]:
-    """Fetch metadata + heatmap without starting a download."""
+async def youtube_info(payload: YouTubeRequest) -> dict[str, Any]:
+    """Fetch metadata + heatmap without starting a download (non-blocking)."""
     try:
-        return fetch_youtube_info(payload.url)
+        return await asyncio.wait_for(
+            asyncio.to_thread(fetch_youtube_info, payload.url),
+            timeout=YOUTUBE_INFO_TIMEOUT,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"Preview timed out after {int(YOUTUBE_INFO_TIMEOUT)} seconds while reading video info. "
+                "This usually happens on active live streams or when YouTube is slow — "
+                "try a finished video/replay URL, or try again in a moment."
+            ),
+        ) from exc
     except DownloadError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - always return a JSON error, never drop the connection
+        raise HTTPException(status_code=502, detail=f"Could not read video info: {exc}") from exc
 
 
 @router.post("/youtube")
-def create_from_youtube(payload: YouTubeRequest) -> dict[str, Any]:
+async def create_from_youtube(payload: YouTubeRequest) -> dict[str, Any]:
     """Start a background job that downloads a YouTube/VOD video and prepares it."""
     url = (payload.url or "").strip()
     if not re.match(r"^https?://", url, re.IGNORECASE):

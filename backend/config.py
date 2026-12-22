@@ -15,11 +15,34 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 BACKEND_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BACKEND_DIR / "config.json"
-FONTS_DIR = BACKEND_DIR / "fonts"
-WORKSPACE_DIR = BACKEND_DIR / "workspace"
-EXPORTS_DIR = BACKEND_DIR / "exports"
-MODELS_DIR = BACKEND_DIR / "models"
+
+
+def _resolve_paths() -> tuple[Path, Path, Path, Path, Path, Path]:
+    """Resolve writable data locations.
+
+    By default everything lives next to the backend (``backend/``) exactly as
+    before.  The Electron desktop wrapper sets ``CLIPPER_DATA_DIR`` in packaged
+    builds so user data (config, workspace, exports, models) is stored in the
+    OS user-data folder instead of the read-only resources directory.
+    """
+    data_override = os.environ.get("CLIPPER_DATA_DIR", "").strip()
+    if data_override:
+        data_dir = Path(data_override).expanduser().resolve()
+        fonts_default = data_dir / "fonts"
+    else:
+        data_dir = BACKEND_DIR
+        fonts_default = BACKEND_DIR / "fonts"
+    fonts_override = os.environ.get("CLIPPER_FONTS_DIR", "").strip()
+    fonts_dir = Path(fonts_override).expanduser().resolve() if fonts_override else fonts_default
+    config_path = data_dir / "config.json"
+    workspace_dir = data_dir / "workspace"
+    exports_dir = data_dir / "exports"
+    models_dir = data_dir / "models"
+    logs_dir = Path(os.environ.get("CLIPPER_LOGS_DIR", "").strip() or str(data_dir / "logs")).expanduser()
+    return config_path, fonts_dir, workspace_dir, exports_dir, models_dir, logs_dir
+
+
+CONFIG_PATH, FONTS_DIR, WORKSPACE_DIR, EXPORTS_DIR, MODELS_DIR, LOGS_DIR = _resolve_paths()
 
 HardwareMode = Literal["auto", "cpu", "cuda"]
 
@@ -78,7 +101,7 @@ class AppConfigUpdate(BaseModel):
 
 def ensure_directories() -> None:
     """Create runtime directories if they do not exist yet."""
-    for directory in (FONTS_DIR, WORKSPACE_DIR, EXPORTS_DIR, MODELS_DIR):
+    for directory in (FONTS_DIR, WORKSPACE_DIR, EXPORTS_DIR, MODELS_DIR, LOGS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
 
 

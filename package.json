@@ -1,0 +1,89 @@
+{
+  "name": "clipper-aplication",
+  "productName": "Clipper Aplication",
+  "version": "0.3.0",
+  "description": "Local-first AI auto-clipper desktop app: Electron shell + Next.js UI + FastAPI backend",
+  "main": "desktop/main.js",
+  "private": true,
+  "author": "Clipper Aplication",
+  "license": "MIT",
+  "scripts": {
+    "postinstall": "node desktop/scripts/ensure-electron.cjs",
+    "desktop": "electron .",
+    "build:desktop:frontend": "npm --prefix frontend run build:standalone",
+    "build:desktop": "npm run build:desktop:frontend && electron-builder --win",
+    "build:desktop:portable": "npm run build:desktop:frontend && electron-builder --win portable",
+    "build:desktop:dir": "npm run build:desktop:frontend && electron-builder --win --dir"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.clipper.aplication",
+    "productName": "Clipper Aplication",
+    "copyright": "Copyright © 2026 Clipper Aplication",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "desktop/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "extraResources": [
+      {
+        "from": "backend",
+        "to": "backend",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!config.json",
+          "!workspace/**",
+          "!exports/**",
+          "!models/**",
+          "!logs/**",
+          "!venv/**",
+          "!.venv/**",
+          "!fonts/*.ttf",
+          "!fonts/*.otf",
+          "!fonts/*.ttc",
+          "!fonts/*.otc"
+        ]
+      },
+      {
+        "from": "frontend/.next",
+        "to": "frontend-next",
+        "filter": [
+          "standalone/**/*"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "desktop/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "Clipper-Aplication-Setup-${version}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Clipper Aplication"
+    },
+    "portable": {
+      "artifactName": "Clipper-Aplication-${version}-portable.${ext}"
+    }
+  }
+}

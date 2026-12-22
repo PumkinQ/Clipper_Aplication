@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import type { ReactNode } from "react";
 import {
   Clock,
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { cn, errorMessage, formatBytes, formatClock } from "@/lib/format";
 import { createFromLocalPath, createFromYoutube, getYoutubeInfo, uploadVideo } from "@/lib/api";
+import { getDesktopBridge, type ClipperDesktopBridge } from "@/lib/desktop";
 import type { JobAccepted, YoutubeInfo } from "@/lib/types";
 import { ProgressBar, Spinner } from "./ui";
 
@@ -138,6 +139,31 @@ export function NewProjectForm({
   // ------------------------------------------------------------- Local
   const [localPath, setLocalPath] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
+  const [browsing, setBrowsing] = useState(false);
+  const [desktop, setDesktop] = useState<ClipperDesktopBridge | null>(null);
+
+  useEffect(() => {
+    setDesktop(getDesktopBridge());
+  }, []);
+
+  const handleBrowse = async () => {
+    if (!desktop) return;
+    setLocalError(null);
+    setBrowsing(true);
+    try {
+      const picked = await desktop.pickVideoFile();
+      if (picked) {
+        setLocalPath(picked);
+        setLocalError(null);
+      }
+    } catch (err) {
+      const message = errorMessage(err);
+      setLocalError(message);
+      onError(message);
+    } finally {
+      setBrowsing(false);
+    }
+  };
 
   const handleLocalSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -401,6 +427,17 @@ export function NewProjectForm({
                   spellCheck={false}
                 />
               </div>
+              {desktop && (
+                <button
+                  type="button"
+                  onClick={() => void handleBrowse()}
+                  disabled={disabled || browsing}
+                  className="btn-secondary mt-2 w-full justify-center"
+                >
+                  {browsing ? <Spinner className="h-3.5 w-3.5" /> : <Search className="h-3.5 w-3.5" />}
+                  {browsing ? "Opening file picker…" : "Browse Video File…"}
+                </button>
+              )}
             </div>
 
             {localError && (

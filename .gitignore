@@ -14,10 +14,15 @@ backend/config.json
 backend/workspace/
 backend/exports/
 backend/models/
+backend/logs/
 backend/fonts/*
 !backend/fonts/.gitkeep
 !backend/fonts/README.md
 *.log
+
+# Electron desktop build output
+dist/
+desktop/*.log
 
 # Node / Next.js
 node_modules/
