@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from config import ensure_directories
-from routers import captions, clips, exports, fonts, jobs, music, projects, system
+from routers import captions, clips, exports, fonts, jobs, music, projects, system, thumbnails
 
 API_VERSION = "0.2.0"
 
@@ -47,6 +47,7 @@ app.include_router(clips.router)
 app.include_router(captions.router)
 app.include_router(music.router)
 app.include_router(exports.router)
+app.include_router(thumbnails.router)
 
 
 @app.get("/")

@@ -19,5 +19,14 @@ librosa>=0.10.1
 # Word-level auto captions (faster-whisper / CTranslate2)
 faster-whisper>=1.0.3
 
+# Optional cloud transcription engines (Groq Whisper / Gemini API) + thumbnail AI style clone
+requests>=2.31.0
+
+# Thumbnail Generator: image compositing + optional subject cutout (rembg)
+Pillow>=10.0.0
+opencv-python-headless>=4.8.0
+rembg>=2.0.50
+onnxruntime>=1.17.0
+
 # Reading embedded font family names from backend/fonts/*.ttf|otf
 fonttools>=4.50.0

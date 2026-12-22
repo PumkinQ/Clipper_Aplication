@@ -8,6 +8,7 @@ import {
   Captions,
   Film,
   FolderOpen,
+  Image as ImageIcon,
   Layers,
   Palette,
   Rocket,
@@ -18,12 +19,15 @@ import {
 import { useLocalStorageState } from "@/hooks/useLocalStorageState";
 import {
   addClip,
+  captureThumbnailFrame,
   deleteClip,
   deleteClipCaptions,
   deleteExport,
   deleteProjectMusic,
+  deleteProjectThumbnail,
   detectHighlights,
   downloadClipSections,
+  getConfig,
   getFonts,
   getProject,
   getWaveform,
@@ -36,6 +40,7 @@ import {
   startExport,
   startTranscription,
   updateClipCaptions,
+  updateConfig,
   uploadProjectMusic,
   waitForJob,
 } from "@/lib/api";
@@ -51,6 +56,7 @@ import {
 } from "@/lib/defaults";
 import { clamp, cn, errorMessage, formatClock, formatDuration, round } from "@/lib/format";
 import type {
+  AppConfig,
   CaptionDoc,
   CaptionSegment,
   CaptionStyle,
@@ -65,6 +71,9 @@ import type {
   Project,
   ProjectMusicEntry,
   SourceType,
+  ThumbnailAsset,
+  ThumbnailEntry,
+  TranscribeEngine,
 } from "@/lib/types";
 import { CaptionsPanel } from "./CaptionsPanel";
 import { ClipList } from "./ClipList";
@@ -72,6 +81,7 @@ import { ExportModal } from "./ExportModal";
 import { Preview } from "./Preview";
 import { StylePanel } from "./StylePanel";
 import { SystemBar } from "./SystemBar";
+import { ThumbnailsPanel } from "./ThumbnailsPanel";
 import { ToastStack, useToasts } from "./Toasts";
 import { Spinner } from "./ui";
 
@@ -85,7 +95,7 @@ const SOURCE_META: Record<SourceType, { label: string; icon: React.ReactNode }> 
   local_path: { label: "Local file", icon: <FolderOpen className="h-3 w-3" /> },
 };
 
-type RightTab = "captions" | "style";
+type RightTab = "captions" | "style" | "thumbnail";
 
 function jobActive(job: Job | null): boolean {
   return !!job && (job.status === "queued" || job.status === "running");
@@ -161,6 +171,7 @@ export function Editor({ projectId }: { projectId: string }) {
   const [fontsLoading, setFontsLoading] = useState(false);
 
   const [exportsList, setExportsList] = useState<ExportEntry[]>([]);
+  const [thumbnailsList, setThumbnailsList] = useState<ThumbnailEntry[]>([]);
   const [outputDir, setOutputDir] = useState<string | null>(null);
   const [exportsLoading, setExportsLoading] = useState(false);
 
@@ -168,6 +179,8 @@ export function Editor({ projectId }: { projectId: string }) {
   const [currentTime, setCurrentTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [rightTab, setRightTab] = useState<RightTab>("captions");
+  const [capturedFrame, setCapturedFrame] = useState<ThumbnailAsset | null>(null);
+  const [capturingFrame, setCapturingFrame] = useState(false);
 
   const [captionStyle, setCaptionStyle] = useLocalStorageState<CaptionStyle>(
     STYLE_STORAGE_KEY,
@@ -190,6 +203,12 @@ export function Editor({ projectId }: { projectId: string }) {
   const [transcribeJob, setTranscribeJob] = useState<Job | null>(null);
   const detectRunningRef = useRef(false);
   const transcribeRunningRef = useRef(false);
+  const [transcribeConfig, setTranscribeConfig] = useState<AppConfig | null>(null);
+  const [transcribeError, setTranscribeError] = useState<{
+    message: string;
+    clipIds: string[] | null;
+    engine: TranscribeEngine;
+  } | null>(null);
 
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportRunning, setExportRunning] = useState(false);
@@ -229,6 +248,7 @@ export function Editor({ projectId }: { projectId: string }) {
       const listing = await listExports(projectId);
       if (!mountedRef.current) return;
       setExportsList(listing.exports || []);
+      setThumbnailsList(listing.thumbnails || []);
       setOutputDir(listing.output_dir || null);
     } catch {
       // Non-fatal: keep whatever list we already have.
@@ -258,6 +278,8 @@ export function Editor({ projectId }: { projectId: string }) {
     setSelectedClipId(null);
     setCurrentTime(0);
     setPlaying(false);
+    setCapturedFrame(null);
+    setCapturingFrame(false);
 
     void (async () => {
       try {
@@ -279,6 +301,33 @@ export function Editor({ projectId }: { projectId: string }) {
       mountedRef.current = false;
     };
   }, [projectId, fetchFonts, fetchExports, fetchWaveform]);
+
+  // Load the saved transcription engine / API keys (backend/config.json).
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cfg = await getConfig();
+        if (cancelled || !mountedRef.current) return;
+        setTranscribeConfig(cfg);
+        // config.json is the source of truth for the selected engine.
+        if (cfg.transcription_engine) {
+          setTranscribeOptions((prev) => ({
+            ...prev,
+            engine: cfg.transcription_engine,
+            ...(cfg.transcription_engine !== "local"
+              ? { cloud_provider: cfg.transcription_engine }
+              : {}),
+          }));
+        }
+      } catch {
+        // Keep local defaults when the config endpoint is unavailable.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [setTranscribeOptions]);
 
   // Poll while the project is still downloading / processing.
   const projectStatus = project?.status;
@@ -393,11 +442,28 @@ export function Editor({ projectId }: { projectId: string }) {
     [setDetectionParams],
   );
 
+  const persistConfig = useCallback(
+    async (patch: Partial<AppConfig>): Promise<AppConfig | null> => {
+      try {
+        const payload = await updateConfig(patch);
+        if (mountedRef.current) setTranscribeConfig(payload.config);
+        return payload.config;
+      } catch (err) {
+        push("error", errorMessage(err));
+        return null;
+      }
+    },
+    [push],
+  );
+
   const handleTranscribeOptionsChange = useCallback(
     (patch: Partial<TranscribeOptions>) => {
       setTranscribeOptions((prev) => ({ ...prev, ...patch }));
+      if (patch.engine) {
+        void persistConfig({ transcription_engine: patch.engine });
+      }
     },
-    [setTranscribeOptions],
+    [setTranscribeOptions, persistConfig],
   );
 
   const handleExportSettingsChange = useCallback(
@@ -743,11 +809,13 @@ export function Editor({ projectId }: { projectId: string }) {
   }, [project, detectionParams, refreshProject, push]);
 
   const handleTranscribe = useCallback(
-    async (clipIds?: string[] | null) => {
+    async (clipIds?: string[] | null, optionsOverride?: TranscribeOptions) => {
       if (!project || transcribingRef.current) return;
       if (project.status !== "ready") return;
+      const options = optionsOverride ?? transcribeOptions;
       transcribingRef.current = true;
       setPlaying(false);
+      setTranscribeError(null);
       setTranscribeJob({
         id: "pending",
         type: "transcribe_clips",
@@ -764,10 +832,11 @@ export function Editor({ projectId }: { projectId: string }) {
       try {
         const accepted = await startTranscription(project.id, {
           clip_ids: clipIds ?? null,
-          model_size: transcribeOptions.model_size,
-          language: transcribeOptions.language,
-          use_vad: transcribeOptions.use_vad,
-          initial_prompt: transcribeOptions.initial_prompt?.trim() || null,
+          engine: options.engine,
+          model_size: options.model_size,
+          language: options.language,
+          use_vad: options.use_vad,
+          initial_prompt: options.initial_prompt?.trim() || null,
         });
         if (mountedRef.current) setTranscribeJob(accepted.job);
         const final = await waitForJob(
@@ -778,13 +847,22 @@ export function Editor({ projectId }: { projectId: string }) {
           { intervalMs: 550 },
         );
         if (final.status === "completed") {
+          setTranscribeError(null);
           await refreshProject();
           push("success", "Captions are ready — review them in the Captions tab.");
         } else {
-          push("error", final.error || "Transcription failed.");
+          const message = final.error || "Transcription failed.";
+          push("error", message);
+          if (options.engine !== "local" && mountedRef.current) {
+            setTranscribeError({ message, clipIds: clipIds ?? null, engine: options.engine });
+          }
         }
       } catch (err) {
-        push("error", errorMessage(err));
+        const message = errorMessage(err);
+        push("error", message);
+        if (options.engine !== "local" && mountedRef.current) {
+          setTranscribeError({ message, clipIds: clipIds ?? null, engine: options.engine });
+        }
       } finally {
         transcribingRef.current = false;
         if (mountedRef.current) setTranscribeJob(null);
@@ -792,6 +870,16 @@ export function Editor({ projectId }: { projectId: string }) {
     },
     [project, transcribeOptions, refreshProject, push],
   );
+
+  const handleSwitchToLocal = useCallback(() => {
+    if (!transcribeError || transcribingRef.current) return;
+    const clipIds = transcribeError.clipIds;
+    const nextOptions: TranscribeOptions = { ...transcribeOptions, engine: "local" };
+    setTranscribeOptions(nextOptions);
+    void persistConfig({ transcription_engine: "local" });
+    setTranscribeError(null);
+    void handleTranscribe(clipIds, nextOptions);
+  }, [transcribeError, transcribeOptions, setTranscribeOptions, persistConfig, handleTranscribe]);
 
   // ------------------------------------------------------------------ callbacks: captions
   const handleSaveCaptions = useCallback(
@@ -1019,6 +1107,56 @@ export function Editor({ projectId }: { projectId: string }) {
       push("error", errorMessage(err));
     }
   }, [project, push]);
+
+  // ------------------------------------------------------------ thumbnail tools
+  const handleDeleteThumbnail = useCallback(
+    async (filename: string): Promise<boolean> => {
+      if (!project) return false;
+      try {
+        const res = await deleteProjectThumbnail(project.id, filename);
+        if (mountedRef.current) {
+          setThumbnailsList(res.thumbnails || []);
+        }
+        push("success", "Thumbnail deleted.");
+        return true;
+      } catch (err) {
+        push("error", errorMessage(err));
+        return false;
+      }
+    },
+    [project, push],
+  );
+
+  const handleCaptureFrame = useCallback(
+    async (timeOverride?: number) => {
+      if (!project || capturingFrame) return;
+      const time =
+        typeof timeOverride === "number" && Number.isFinite(timeOverride)
+          ? timeOverride
+          : currentTime;
+      const clipId =
+        selectedClip && time >= selectedClip.start - 0.05 && time <= selectedClip.end + 0.05
+          ? selectedClip.id
+          : null;
+      setCapturingFrame(true);
+      try {
+        const res = await captureThumbnailFrame(project.id, Math.max(0, time), clipId);
+        if (!mountedRef.current) return;
+        const capturedTime = res.frame.time ?? Math.max(0, time);
+        setCapturedFrame({ ...res.frame, kind: "capture", time: capturedTime });
+        setRightTab("thumbnail");
+        push(
+          "success",
+          `Captured current frame at ${formatClock(capturedTime, true)} — edit it on the Thumbnail canvas.`,
+        );
+      } catch (err) {
+        push("error", errorMessage(err));
+      } finally {
+        if (mountedRef.current) setCapturingFrame(false);
+      }
+    },
+    [capturingFrame, currentTime, project, push, selectedClip],
+  );
 
   // ------------------------------------------------------------------ render: loading / errors
   if (loading) {
@@ -1284,6 +1422,8 @@ export function Editor({ projectId }: { projectId: string }) {
               onSetClipEnd={() => {
                 if (selectedClip) void handleTrimClip(selectedClip.id, selectedClip.start, currentTime);
               }}
+              onCaptureFrame={(time) => void handleCaptureFrame(time)}
+              capturingFrame={capturingFrame}
               peaks={peaks}
               clips={clips}
               onSeek={handleSeek}
@@ -1309,6 +1449,11 @@ export function Editor({ projectId }: { projectId: string }) {
                       label: "Style",
                       icon: <Palette className="h-3.5 w-3.5" />,
                     },
+                    {
+                      id: "thumbnail" as RightTab,
+                      label: "Thumbnails",
+                      icon: <ImageIcon className="h-3.5 w-3.5" />,
+                    },
                   ]
                 ).map((tab) => {
                   const active = rightTab === tab.id;
@@ -1320,7 +1465,7 @@ export function Editor({ projectId }: { projectId: string }) {
                       aria-selected={active}
                       onClick={() => setRightTab(tab.id)}
                       className={cn(
-                        "relative inline-flex items-center gap-1.5 rounded-t-lg px-3 py-2.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60",
+                        "relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-t-lg px-2.5 py-2.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 xl:px-3",
                         active ? "text-white" : "text-slate-400 hover:text-slate-200",
                       )}
                     >
@@ -1341,13 +1486,13 @@ export function Editor({ projectId }: { projectId: string }) {
                     </button>
                   );
                 })}
-                <span className="ml-auto pr-2 text-[10px] text-slate-500">
+                <span className="ml-auto min-w-0 truncate pl-1 pr-2 text-[10px] text-slate-500">
                   {selectedClip ? selectedClip.label : "No clip"}
                 </span>
               </div>
 
               <div className="min-h-0 flex-1">
-                {rightTab === "captions" ? (
+                <div className={cn("h-full min-h-0", rightTab !== "captions" && "hidden")}>
                   <CaptionsPanel
                     clip={selectedClip}
                     caption={selectedCaption}
@@ -1357,13 +1502,19 @@ export function Editor({ projectId }: { projectId: string }) {
                     transcribing={transcribing}
                     transcribeProgress={transcribeProgress}
                     transcribeMessage={transcribeMessage}
+                    config={transcribeConfig}
+                    onSaveConfig={persistConfig}
+                    transcribeError={transcribeError}
+                    onSwitchToLocal={handleSwitchToLocal}
+                    onNotify={(message) => push("error", message)}
                     onSave={handleSaveCaptions}
                     onDelete={handleDeleteCaptions}
                     onDownloadSubtitle={(format) => handleDownloadSubtitles(format, selectedClipId)}
                     selectedClipCount={selectedClipCount}
                     busy={detecting || exportRunning}
                   />
-                ) : (
+                </div>
+                <div className={cn("h-full min-h-0", rightTab !== "style" && "hidden")}>
                   <StylePanel
                     style={captionStyle}
                     onChange={handleStyleChange}
@@ -1372,7 +1523,21 @@ export function Editor({ projectId }: { projectId: string }) {
                     fontsLoading={fontsLoading}
                     onRefreshFonts={() => void fetchFonts()}
                   />
-                )}
+                </div>
+                <div className={cn("h-full min-h-0", rightTab !== "thumbnail" && "hidden")}>
+                  <ThumbnailsPanel
+                    active={rightTab === "thumbnail"}
+                    projectId={project.id}
+                    clip={selectedClip}
+                    currentTime={currentTime}
+                    fonts={fonts}
+                    fontsLoading={fontsLoading}
+                    onRefreshFonts={() => void fetchFonts()}
+                    capturedFrame={capturedFrame}
+                    onNotify={push}
+                    onThumbnailsChanged={() => void fetchExports()}
+                  />
+                </div>
               </div>
             </div>
           </aside>
@@ -1403,11 +1568,13 @@ export function Editor({ projectId }: { projectId: string }) {
         exportError={exportError}
         exportResult={exportResult}
         exports={exportsList}
+        thumbnails={thumbnailsList}
         outputDir={outputDir}
         exportsLoading={exportsLoading}
         onStart={() => void handleStartExport()}
         onDownloadSubtitles={handleDownloadSubtitles}
         onDeleteExport={handleDeleteExport}
+        onDeleteThumbnail={handleDeleteThumbnail}
         onOpenFolder={() => void handleOpenExportFolder()}
         onRefreshExports={() => void fetchExports()}
       />

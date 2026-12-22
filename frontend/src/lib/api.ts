@@ -23,7 +23,17 @@ import type {
   ProjectSummary,
   SubtitleRequestPayload,
   SubtitleResponse,
+  ThumbnailAsset,
+  ThumbnailEntry,
+  ThumbnailFramesResponse,
+  ThumbnailLocalSettings,
+  ThumbnailPreset,
+  ThumbnailSpec,
+  ThumbnailStyleReference,
+  ThumbnailsListing,
+  TranscribeEngine,
   TranscribeRequest,
+  TranscriptionTestResult,
   TransitionName,
   WaveformResponse,
   YoutubeInfo,
@@ -145,10 +155,25 @@ export function getHardware(force = false): Promise<HardwarePayload> {
   return request<HardwarePayload>(`/api/system/hardware${force ? "?force=true" : ""}`);
 }
 
+export function getConfig(): Promise<AppConfig> {
+  return request<AppConfig>("/api/system/config");
+}
+
 export function updateConfig(patch: Partial<AppConfig>): Promise<HardwarePayload> {
   return request<HardwarePayload>("/api/system/config", {
     method: "PUT",
     body: JSON.stringify(patch),
+  });
+}
+
+export function testTranscriptionConnection(
+  engine: TranscribeEngine,
+  apiKey?: string | null,
+): Promise<TranscriptionTestResult> {
+  return request<TranscriptionTestResult>("/api/system/transcription/test", {
+    method: "POST",
+    body: JSON.stringify({ engine, ...(apiKey ? { api_key: apiKey } : {}) }),
+    timeoutMs: 40_000,
   });
 }
 
@@ -492,6 +517,167 @@ export function openExportFolder(projectId: string): Promise<{ opened: boolean; 
   return request(`/api/projects/${encodeURIComponent(projectId)}/exports/open`, {
     method: "POST",
   });
+}
+
+// ------------------------------------------------------- thumbnail generator
+export function getThumbnailFrames(
+  projectId: string,
+  clipId: string,
+  count = 6,
+): Promise<ThumbnailFramesResponse> {
+  return request<ThumbnailFramesResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/frames`,
+    {
+      method: "POST",
+      body: JSON.stringify({ count }),
+      timeoutMs: 120_000,
+    },
+  );
+}
+
+export function captureThumbnailFrame(
+  projectId: string,
+  time: number,
+  clipId?: string | null,
+): Promise<{ project_id: string; frame: ThumbnailAsset }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/thumbnails/capture-frame`, {
+    method: "POST",
+    body: JSON.stringify({ time, ...(clipId ? { clip_id: clipId } : {}) }),
+    timeoutMs: 60_000,
+  });
+}
+
+export function uploadThumbnailAsset(
+  projectId: string,
+  file: File,
+): Promise<{ asset: ThumbnailAsset }> {
+  const form = new FormData();
+  form.append("file", file);
+  return request(`/api/projects/${encodeURIComponent(projectId)}/thumbnails/upload`, {
+    method: "POST",
+    body: form,
+    timeoutMs: 60_000,
+  });
+}
+
+export function createThumbnailCutout(
+  projectId: string,
+  asset: string,
+): Promise<{ cutout: ThumbnailAsset }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/thumbnails/cutout`, {
+    method: "POST",
+    body: JSON.stringify({ asset }),
+    timeoutMs: 120_000,
+  });
+}
+
+export function composeThumbnailLocal(
+  projectId: string,
+  sourceAsset: string,
+  aspect: ThumbnailSpec["aspect"],
+  settings: ThumbnailLocalSettings,
+): Promise<ThumbnailAsset & { source_asset: string }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/thumbnails/local-compose`, {
+    method: "POST",
+    body: JSON.stringify({ source_asset: sourceAsset, aspect, settings }),
+    timeoutMs: 60_000,
+  });
+}
+
+export function cloneThumbnailStyleAI(
+  projectId: string,
+  payload: {
+    source_asset: string;
+    aspect: ThumbnailSpec["aspect"];
+    reference_filenames: string[];
+    face_asset?: string | null;
+    prompt?: string;
+  },
+): Promise<ThumbnailAsset> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/thumbnails/ai-clone`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+    timeoutMs: 240_000,
+  });
+}
+
+export function listThumbnailReferences(): Promise<{ references: ThumbnailStyleReference[] }> {
+  return request("/api/thumbnails/references");
+}
+
+export function uploadThumbnailReference(
+  file: File,
+): Promise<{ reference: ThumbnailStyleReference; references: ThumbnailStyleReference[] }> {
+  const form = new FormData();
+  form.append("file", file);
+  return request("/api/thumbnails/references", {
+    method: "POST",
+    body: form,
+    timeoutMs: 60_000,
+  });
+}
+
+export function deleteThumbnailReference(
+  filename: string,
+): Promise<{ deleted: boolean; filename: string; references: ThumbnailStyleReference[] }> {
+  return request(`/api/thumbnails/references/${encodeURIComponent(filename)}`, {
+    method: "DELETE",
+  });
+}
+
+export function listThumbnailPresets(): Promise<{ presets: ThumbnailPreset[] }> {
+  return request("/api/thumbnails/presets");
+}
+
+export function saveThumbnailPreset(
+  name: string,
+  spec: ThumbnailSpec,
+  id?: string | null,
+): Promise<{ preset: ThumbnailPreset; presets: ThumbnailPreset[] }> {
+  return request("/api/thumbnails/presets", {
+    method: "POST",
+    body: JSON.stringify({ name, spec, ...(id ? { id } : {}) }),
+  });
+}
+
+export function deleteThumbnailPreset(
+  id: string,
+): Promise<{ deleted: boolean; id: string; presets: ThumbnailPreset[] }> {
+  return request(`/api/thumbnails/presets/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function exportThumbnail(
+  projectId: string,
+  payload: {
+    image_base64: string;
+    aspect: ThumbnailSpec["aspect"];
+    title?: string | null;
+    clip_id?: string | null;
+    mode?: string | null;
+    spec?: ThumbnailSpec | null;
+  },
+): Promise<{ project_id: string; output_dir: string; thumbnail: ThumbnailEntry }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/thumbnails/export`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+    timeoutMs: 120_000,
+  });
+}
+
+export function listProjectThumbnails(projectId: string): Promise<ThumbnailsListing> {
+  return request<ThumbnailsListing>(`/api/projects/${encodeURIComponent(projectId)}/thumbnails`);
+}
+
+export function deleteProjectThumbnail(
+  projectId: string,
+  filename: string,
+): Promise<{ deleted: boolean; filename: string; thumbnails: ThumbnailEntry[] }> {
+  return request(
+    `/api/thumbnails/${encodeURIComponent(projectId)}/${encodeURIComponent(filename)}`,
+    { method: "DELETE" },
+  );
 }
 
 export type { DetectionResult, Job, JobAccepted };

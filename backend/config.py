@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, field_validator
 BACKEND_DIR = Path(__file__).resolve().parent
 
 
-def _resolve_paths() -> tuple[Path, Path, Path, Path, Path, Path]:
+def _resolve_paths() -> tuple[Path, Path, Path, Path, Path, Path, Path, Path]:
     """Resolve writable data locations.
 
     By default everything lives next to the backend (``backend/``) exactly as
@@ -39,12 +39,33 @@ def _resolve_paths() -> tuple[Path, Path, Path, Path, Path, Path]:
     exports_dir = data_dir / "exports"
     models_dir = data_dir / "models"
     logs_dir = Path(os.environ.get("CLIPPER_LOGS_DIR", "").strip() or str(data_dir / "logs")).expanduser()
-    return config_path, fonts_dir, workspace_dir, exports_dir, models_dir, logs_dir
+    thumbnail_styles_dir = data_dir / "thumbnail_styles"
+    thumbnail_presets_path = data_dir / "thumbnail_presets.json"
+    return (
+        config_path,
+        fonts_dir,
+        workspace_dir,
+        exports_dir,
+        models_dir,
+        logs_dir,
+        thumbnail_styles_dir,
+        thumbnail_presets_path,
+    )
 
 
-CONFIG_PATH, FONTS_DIR, WORKSPACE_DIR, EXPORTS_DIR, MODELS_DIR, LOGS_DIR = _resolve_paths()
+(
+    CONFIG_PATH,
+    FONTS_DIR,
+    WORKSPACE_DIR,
+    EXPORTS_DIR,
+    MODELS_DIR,
+    LOGS_DIR,
+    THUMBNAIL_STYLES_DIR,
+    THUMBNAIL_PRESETS_PATH,
+) = _resolve_paths()
 
 HardwareMode = Literal["auto", "cpu", "cuda"]
+TranscriptionEngine = Literal["local", "groq", "gemini"]
 
 _CONFIG_LOCK = threading.RLock()
 
@@ -59,8 +80,20 @@ class AppConfig(BaseModel):
     encoder_quality: int = Field(default=20, ge=0, le=51)
 
     # Caption defaults (the UI can override these per request).
-    whisper_model: str = "small"
+    # ``whisper_model`` empty or "auto" => Small on CPU / Large v3 Turbo on GPU.
+    whisper_model: str = ""
     whisper_language: str = "id"
+
+    # Transcription engine: local faster-whisper or a cloud provider.
+    # API keys are stored locally in config.json (git-ignored, never committed).
+    transcription_engine: TranscriptionEngine = "local"
+    groq_api_key: str = ""
+    gemini_api_key: str = ""
+
+    # Hybrid Thumbnail Generator: optional cloud image APIs for AI Style Clone.
+    gemini_image_model: str = "gemini-2.5-flash-image"
+    openai_api_key: str = ""
+    fal_api_key: str = ""
 
     # Optional explicit binary locations. Empty string => auto-detect.
     ffmpeg_path: str = ""
@@ -80,9 +113,11 @@ class AppConfig(BaseModel):
     @classmethod
     def _validate_whisper_model(cls, value: str) -> str:
         allowed = {"tiny", "base", "small", "medium", "large-v3", "large-v3-turbo", "turbo"}
-        value = (value or "base").lower()
+        value = (value or "").strip().lower()
+        if value in {"", "auto"}:
+            return ""
         if value not in allowed:
-            raise ValueError(f"whisper_model must be one of {sorted(allowed)}")
+            raise ValueError(f"whisper_model must be one of {sorted(allowed | {'auto'})}")
         return value
 
 
@@ -94,6 +129,12 @@ class AppConfigUpdate(BaseModel):
     encoder_quality: int | None = Field(default=None, ge=0, le=51)
     whisper_model: str | None = None
     whisper_language: str | None = None
+    transcription_engine: TranscriptionEngine | None = None
+    groq_api_key: str | None = Field(default=None, max_length=512)
+    gemini_api_key: str | None = Field(default=None, max_length=512)
+    gemini_image_model: str | None = Field(default=None, max_length=128)
+    openai_api_key: str | None = Field(default=None, max_length=512)
+    fal_api_key: str | None = Field(default=None, max_length=512)
     ffmpeg_path: str | None = None
     ffprobe_path: str | None = None
     ytdlp_path: str | None = None
@@ -101,7 +142,7 @@ class AppConfigUpdate(BaseModel):
 
 def ensure_directories() -> None:
     """Create runtime directories if they do not exist yet."""
-    for directory in (FONTS_DIR, WORKSPACE_DIR, EXPORTS_DIR, MODELS_DIR, LOGS_DIR):
+    for directory in (FONTS_DIR, WORKSPACE_DIR, EXPORTS_DIR, MODELS_DIR, LOGS_DIR, THUMBNAIL_STYLES_DIR):
         directory.mkdir(parents=True, exist_ok=True)
 
 

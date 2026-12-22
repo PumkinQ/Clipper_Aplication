@@ -2,7 +2,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Captions,
+  Check,
+  Cloud,
+  Cpu,
+  KeyRound,
   Languages,
   PencilLine,
   Plus,
@@ -11,17 +16,33 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { WHISPER_LANGUAGES, WHISPER_MODELS, type TranscribeOptions } from "@/lib/defaults";
+import {
+  CLOUD_ENGINES,
+  WHISPER_LANGUAGES,
+  WHISPER_MODELS,
+  type TranscribeOptions,
+} from "@/lib/defaults";
 import {
   clamp,
   cn,
+  errorMessage,
   formatDuration,
   formatTimeInput,
   parseTimeInput,
   round,
 } from "@/lib/format";
-import type { CaptionDoc, CaptionSegment, Clip, Word } from "@/lib/types";
+import { testTranscriptionConnection } from "@/lib/api";
+import type {
+  AppConfig,
+  CaptionDoc,
+  CaptionSegment,
+  Clip,
+  CloudTranscribeEngine,
+  TranscribeEngine,
+  Word,
+} from "@/lib/types";
 import { ConfirmDialog, ProgressBar, Spinner, Toggle } from "./ui";
+import { SystemBar } from "./SystemBar";
 
 interface DraftSegment {
   key: string;
@@ -109,6 +130,11 @@ export interface CaptionsPanelProps {
   onDownloadSubtitle?: (format: "srt" | "ass") => Promise<boolean>;
   selectedClipCount: number;
   busy?: boolean;
+  config: AppConfig | null;
+  onSaveConfig: (patch: Partial<AppConfig>) => Promise<AppConfig | null>;
+  transcribeError?: { message: string; clipIds: string[] | null; engine: TranscribeEngine } | null;
+  onSwitchToLocal?: () => void;
+  onNotify?: (message: string) => void;
 }
 
 export function CaptionsPanel({
@@ -125,6 +151,11 @@ export function CaptionsPanel({
   onDownloadSubtitle,
   selectedClipCount,
   busy,
+  config,
+  onSaveConfig,
+  transcribeError,
+  onSwitchToLocal,
+  onNotify,
 }: CaptionsPanelProps) {
   const clipId = clip?.id ?? null;
   const clipStart = clip?.start ?? 0;
@@ -140,6 +171,87 @@ export function CaptionsPanel({
   const [downloadingSubtitle, setDownloadingSubtitle] = useState<"srt" | "ass" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const engine: TranscribeEngine = transcribeOptions.engine || "local";
+  const mode: "local" | "cloud" = engine === "local" ? "local" : "cloud";
+  const cloudProvider: CloudTranscribeEngine =
+    engine === "local" ? transcribeOptions.cloud_provider || "groq" : engine;
+  const cloudMeta = CLOUD_ENGINES.find((item) => item.value === cloudProvider) ?? CLOUD_ENGINES[0];
+  const savedApiKey =
+    cloudProvider === "groq" ? config?.groq_api_key || "" : config?.gemini_api_key || "";
+  const hasApiKey = savedApiKey.trim().length > 0;
+  const weakIndonesianModel =
+    mode === "local" &&
+    transcribeOptions.language === "id" &&
+    (transcribeOptions.model_size === "tiny" || transcribeOptions.model_size === "base");
+
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [savingKey, setSavingKey] = useState(false);
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  useEffect(() => {
+    setApiKeyDraft("");
+    setTestResult(null);
+  }, [cloudProvider]);
+
+  const handleModeChange = (nextMode: "local" | "cloud") => {
+    if (nextMode === "local") {
+      onTranscribeOptionsChange({ engine: "local" });
+    } else {
+      const provider = transcribeOptions.cloud_provider || "groq";
+      onTranscribeOptionsChange({ engine: provider, cloud_provider: provider });
+    }
+    setApiKeyDraft("");
+    setTestResult(null);
+  };
+
+  const handleCloudProviderChange = (provider: CloudTranscribeEngine) => {
+    onTranscribeOptionsChange({ engine: provider, cloud_provider: provider });
+    setApiKeyDraft("");
+    setTestResult(null);
+  };
+
+  const handleSaveApiKey = async () => {
+    const key = apiKeyDraft.trim();
+    if (!key || savingKey) return;
+    setSavingKey(true);
+    setTestResult(null);
+    try {
+      const field = cloudProvider === "groq" ? "groq_api_key" : "gemini_api_key";
+      const updated = await onSaveConfig({ [field]: key });
+      if (updated) {
+        setApiKeyDraft("");
+        setTestResult({
+          ok: true,
+          message: `${cloudMeta.label} API key saved to backend/config.json.`,
+        });
+      }
+    } finally {
+      setSavingKey(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    if (testingConnection) return;
+    const draft = apiKeyDraft.trim();
+    setTestingConnection(true);
+    setTestResult(null);
+    try {
+      if (draft) {
+        const field = cloudProvider === "groq" ? "groq_api_key" : "gemini_api_key";
+        const updated = await onSaveConfig({ [field]: draft });
+        if (!updated) return;
+        setApiKeyDraft("");
+      }
+      const result = await testTranscriptionConnection(cloudProvider);
+      setTestResult({ ok: result.ok, message: result.message });
+    } catch (err) {
+      setTestResult({ ok: false, message: errorMessage(err) });
+    } finally {
+      setTestingConnection(false);
+    }
+  };
 
   const handleDownloadSubtitle = async (format: "srt" | "ass") => {
     if (!onDownloadSubtitle || downloadingSubtitle) return;
@@ -349,58 +461,253 @@ export function CaptionsPanel({
       <div className="shrink-0 space-y-3 border-b border-white/5 px-3.5 py-3.5">
         <div className="flex items-center gap-2">
           <Sparkles className="h-3.5 w-3.5 text-accent-soft" />
-          <span className="text-xs font-semibold text-slate-200">Auto-caption</span>
-          <span className="ml-auto text-[10px] text-slate-500">faster-whisper · local</span>
+          <span className="text-xs font-semibold text-slate-200">Generate Subtitles</span>
+          <span className="ml-auto text-[10px] text-slate-500">
+            {mode === "local" ? "faster-whisper · offline" : `${cloudMeta.label} · cloud`}
+          </span>
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          <label className="block">
-            <span className="label mb-1 block text-[10px]">Model</span>
-            <select
-              value={transcribeOptions.model_size}
-              onChange={(event) => onTranscribeOptionsChange({ model_size: event.target.value })}
-              disabled={transcribing}
-              className="input px-2 py-1.5 text-xs"
-            >
-              {WHISPER_MODELS.map((model) => (
-                <option key={model.value} value={model.value} className="bg-ink-900">
-                  {model.label}
-                </option>
-              ))}
-              {!WHISPER_MODELS.some((model) => model.value === transcribeOptions.model_size) && (
-                <option value={transcribeOptions.model_size} className="bg-ink-900">
-                  {transcribeOptions.model_size}
-                </option>
-              )}
-            </select>
-          </label>
-          <label className="block">
-            <span className="label mb-1 block text-[10px]">Language</span>
-            <select
-              value={transcribeOptions.language}
-              onChange={(event) => onTranscribeOptionsChange({ language: event.target.value })}
-              disabled={transcribing}
-              className="input px-2 py-1.5 text-xs"
-            >
-              {WHISPER_LANGUAGES.map((language) => (
-                <option key={language.value} value={language.value} className="bg-ink-900">
-                  {language.label}
-                </option>
-              ))}
-              {!WHISPER_LANGUAGES.some((language) => language.value === transcribeOptions.language) && (
-                <option value={transcribeOptions.language} className="bg-ink-900">
-                  {transcribeOptions.language}
-                </option>
-              )}
-            </select>
-          </label>
+
+        {/* prominent Local (Offline) vs AI API (Cloud) mode toggle */}
+        <div
+          role="tablist"
+          aria-label="Subtitle generation mode"
+          className="grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-black/30 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "local"}
+            onClick={() => handleModeChange("local")}
+            disabled={transcribing}
+            className={cn(
+              "inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-60",
+              mode === "local" ? "bg-accent text-white shadow-sm" : "text-slate-400 hover:text-slate-100",
+            )}
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            Local (Offline)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "cloud"}
+            onClick={() => handleModeChange("cloud")}
+            disabled={transcribing}
+            className={cn(
+              "inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-60",
+              mode === "cloud" ? "bg-accent text-white shadow-sm" : "text-slate-400 hover:text-slate-100",
+            )}
+          >
+            <Cloud className="h-3.5 w-3.5" />
+            AI API (Cloud)
+          </button>
         </div>
-        <Toggle
-          checked={transcribeOptions.use_vad}
-          disabled={transcribing}
-          onChange={(value) => onTranscribeOptionsChange({ use_vad: value })}
-          label="Voice activity detection"
-          hint="Skips silence so timestamps stay tight on clips with pauses."
-        />
+
+        {mode === "local" ? (
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block">
+                <span className="label mb-1 block text-[10px]">Model</span>
+                <select
+                  value={transcribeOptions.model_size}
+                  onChange={(event) => onTranscribeOptionsChange({ model_size: event.target.value })}
+                  disabled={transcribing}
+                  className="input px-2 py-1.5 text-xs"
+                  aria-label="Local Whisper model"
+                >
+                  {WHISPER_MODELS.map((model) => (
+                    <option key={model.value} value={model.value} className="bg-ink-900">
+                      {model.label}
+                    </option>
+                  ))}
+                  {!WHISPER_MODELS.some((model) => model.value === transcribeOptions.model_size) && (
+                    <option value={transcribeOptions.model_size} className="bg-ink-900">
+                      {transcribeOptions.model_size}
+                    </option>
+                  )}
+                </select>
+              </label>
+              <label className="block">
+                <span className="label mb-1 block text-[10px]">Language</span>
+                <select
+                  value={transcribeOptions.language}
+                  onChange={(event) => onTranscribeOptionsChange({ language: event.target.value })}
+                  disabled={transcribing}
+                  className="input px-2 py-1.5 text-xs"
+                  aria-label="Subtitle language"
+                >
+                  {WHISPER_LANGUAGES.map((language) => (
+                    <option key={language.value} value={language.value} className="bg-ink-900">
+                      {language.label}
+                    </option>
+                  ))}
+                  {!WHISPER_LANGUAGES.some((language) => language.value === transcribeOptions.language) && (
+                    <option value={transcribeOptions.language} className="bg-ink-900">
+                      {transcribeOptions.language}
+                    </option>
+                  )}
+                </select>
+              </label>
+            </div>
+            {weakIndonesianModel && (
+              <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[10px] leading-relaxed text-amber-200">
+                Tiny and Base models frequently hallucinate on Indonesian speech. Use Small, Medium or
+                Large v3 Turbo (or an AI API engine) for accurate Indonesian captions.
+              </p>
+            )}
+            <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="label text-[10px]">CPU / GPU Hardware</span>
+                <span className="text-[10px] text-slate-500">
+                  {transcribeOptions.model_size === "auto" ? "Auto model per device" : ""}
+                </span>
+              </div>
+              <SystemBar compact onError={onNotify} className="!gap-1.5" />
+            </div>
+            <Toggle
+              checked={transcribeOptions.use_vad}
+              disabled={transcribing}
+              onChange={(value) => onTranscribeOptionsChange({ use_vad: value })}
+              label="Voice activity detection"
+              hint="Skips silence so timestamps stay tight on clips with pauses."
+            />
+            <p className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-1.5 text-[10px] leading-relaxed text-slate-500">
+              100% offline — no API key required. Anti-hallucination pipeline: VAD, no previous-text
+              conditioning, beam search, repetition penalty and artifact filtering.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              {CLOUD_ENGINES.map((option) => {
+                const active = cloudProvider === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handleCloudProviderChange(option.value)}
+                    disabled={transcribing}
+                    className={cn(
+                      "rounded-lg border px-2 py-1.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-60",
+                      active
+                        ? "border-accent/70 bg-accent/15 text-white"
+                        : "border-white/10 bg-black/20 text-slate-300 hover:border-white/20",
+                    )}
+                  >
+                    <span className="block truncate text-xs font-semibold">{option.label}</span>
+                    <span className="block truncate font-mono text-[9px] text-slate-400">
+                      {option.model}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={cn(
+                  "chip",
+                  hasApiKey
+                    ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-300",
+                )}
+              >
+                {hasApiKey ? "✓ API Key Ready" : "⚠ Set API Key"}
+              </span>
+              <span className="text-[10px] text-slate-500">stored locally in backend/config.json</span>
+            </div>
+
+            <div className="space-y-1.5 rounded-lg border border-white/[0.06] bg-white/[0.02] p-2">
+              <label className="block">
+                <span className="label mb-1 block text-[10px]">{cloudMeta.label} API Key</span>
+                <div className="flex items-center gap-1.5">
+                  <div className="relative min-w-0 flex-1">
+                    <KeyRound className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+                    <input
+                      type="password"
+                      value={apiKeyDraft}
+                      onChange={(event) => setApiKeyDraft(event.target.value)}
+                      disabled={savingKey || transcribing}
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={
+                        hasApiKey
+                          ? "•••••••• saved — paste new key to replace"
+                          : `Paste ${cloudMeta.label} API key…`
+                      }
+                      className="input w-full py-1.5 pl-7 pr-2 text-xs"
+                      aria-label={`${cloudMeta.label} API key`}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveApiKey()}
+                    disabled={!apiKeyDraft.trim() || savingKey || transcribing}
+                    className="btn-secondary shrink-0 px-2 py-1.5 text-[11px]"
+                    title="Save this API key to backend/config.json"
+                  >
+                    {savingKey ? <Spinner className="h-3 w-3" /> : <Check className="h-3 w-3" />}
+                    Save
+                  </button>
+                </div>
+              </label>
+              <button
+                type="button"
+                onClick={() => void handleTestConnection()}
+                disabled={
+                  testingConnection ||
+                  transcribing ||
+                  savingKey ||
+                  (!hasApiKey && !apiKeyDraft.trim())
+                }
+                className="btn-secondary w-full py-1.5 text-[11px]"
+                title="Verify the API key and connection before transcribing"
+              >
+                {testingConnection ? <Spinner className="h-3 w-3" /> : <Cloud className="h-3 w-3" />}
+                Test Connection
+              </button>
+              {testResult && (
+                <p
+                  className={cn(
+                    "rounded-md border px-2 py-1.5 text-[10px] leading-relaxed",
+                    testResult.ok
+                      ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-200"
+                      : "border-rose-500/25 bg-rose-500/10 text-rose-200",
+                  )}
+                >
+                  {testResult.ok ? "✓ " : "⚠ "}
+                  {testResult.message}
+                </p>
+              )}
+            </div>
+
+            <p className="text-[10px] leading-relaxed text-slate-500">{cloudMeta.hint}</p>
+
+            <label className="block">
+              <span className="label mb-1 block text-[10px]">Language</span>
+              <select
+                value={transcribeOptions.language}
+                onChange={(event) => onTranscribeOptionsChange({ language: event.target.value })}
+                disabled={transcribing}
+                className="input w-full px-2 py-1.5 text-xs"
+                aria-label="Subtitle language"
+              >
+                {WHISPER_LANGUAGES.map((language) => (
+                  <option key={language.value} value={language.value} className="bg-ink-900">
+                    {language.label}
+                  </option>
+                ))}
+                {!WHISPER_LANGUAGES.some((language) => language.value === transcribeOptions.language) && (
+                  <option value={transcribeOptions.language} className="bg-ink-900">
+                    {transcribeOptions.language}
+                  </option>
+                )}
+              </select>
+            </label>
+          </div>
+        )}
+
         <label className="block">
           <span className="label mb-1 block text-[10px]">Context / Vocabulary Prompt</span>
           <textarea
@@ -415,11 +722,21 @@ export function CaptionsPanel({
             aria-label="Context or vocabulary prompt"
           />
           <span className="mt-1 block text-[10px] leading-snug text-slate-500">
-            Biases Indonesian transcription toward your names and vocabulary (Whisper{" "}
-            <span className="font-mono text-slate-400">initial_prompt</span>). Audio is cleaned to 16 kHz mono with
-            high-pass/low-pass + loudnorm before Whisper runs.
+            {mode === "local" ? (
+              <>
+                Biases transcription toward your names and vocabulary. Audio is cleaned to 16 kHz mono
+                with <span className="font-mono text-slate-400">afftdn + high-pass/low-pass + dynaudnorm</span>{" "}
+                before Whisper runs.
+              </>
+            ) : (
+              <>
+                Passed to {cloudMeta.label} as a vocabulary/context hint. Clip audio is cleaned locally
+                and uploaded for transcription only.
+              </>
+            )}
           </span>
         </label>
+
         <button
           type="button"
           onClick={() => onTranscribe(null)}
@@ -447,6 +764,26 @@ export function CaptionsPanel({
               <span className="font-mono text-slate-400">{Math.round(transcribeProgress)}%</span>
             </div>
             <ProgressBar value={transcribeProgress} />
+          </div>
+        )}
+
+        {transcribeError && !transcribing && (
+          <div className="space-y-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-200">
+            <div className="flex items-start gap-1.5">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="break-words leading-relaxed">{transcribeError.message}</span>
+            </div>
+            {onSwitchToLocal && transcribeError.engine !== "local" && (
+              <button
+                type="button"
+                onClick={onSwitchToLocal}
+                disabled={busy}
+                className="btn-secondary w-full py-1.5 text-[11px]"
+              >
+                <Cpu className="h-3 w-3" />
+                Switch to Local (Offline)
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -512,12 +849,35 @@ export function CaptionsPanel({
 
             {caption && (
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-slate-500">
+                <span>
+                  Engine:{" "}
+                  {caption.engine === "groq"
+                    ? "Groq Whisper"
+                    : caption.engine === "gemini"
+                      ? "Gemini API"
+                      : caption.engine === "local"
+                        ? "Local (Offline)"
+                        : "—"}
+                </span>
                 <span>Model: {caption.model || "—"}</span>
                 <span>Device: {(caption.device || "—").toUpperCase()}</span>
                 <span>Lines: {draft.length}</span>
                 {caption.edited && <span className="text-amber-300">Manually edited</span>}
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => onTranscribe([clip.id])}
+              disabled={transcribing || busy}
+              className="btn-secondary w-full py-1.5 text-[11px]"
+              title={`Re-transcribe this clip with ${
+                mode === "local" ? `local Whisper (${transcribeOptions.model_size})` : `${cloudMeta.label} (${cloudMeta.model})`
+              } and the current language / vocabulary hint`}
+            >
+              {transcribing ? <Spinner className="h-3 w-3" /> : <Sparkles className="h-3 w-3" />}
+              Re-transcribe This Clip
+            </button>
 
             {hasCaption && onDownloadSubtitle && (
               <div className="flex items-center gap-1.5 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2 py-1.5">

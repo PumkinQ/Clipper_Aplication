@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
+  Camera,
   Captions,
   Monitor,
   Pause,
@@ -159,6 +160,9 @@ export interface PreviewProps {
   onPlayingChange: (playing: boolean) => void;
   onSetClipStart: () => void;
   onSetClipEnd: () => void;
+  /** Capture the exact paused frame for the Thumbnail generator. */
+  onCaptureFrame?: (time?: number) => void;
+  capturingFrame?: boolean;
   // timeline
   peaks: number[] | null;
   clips: Clip[];
@@ -197,6 +201,8 @@ export function Preview({
   onPlayingChange,
   onSetClipStart,
   onSetClipEnd,
+  onCaptureFrame,
+  capturingFrame = false,
   peaks,
   clips,
   onSeek,
@@ -521,6 +527,35 @@ export function Preview({
     const clip = selectedClipRef.current;
     seekTo(clip ? clip.end : durationRef.current);
   }, [seekTo]);
+
+  const handleCaptureFrame = useCallback(() => {
+    if (!onCaptureFrame) return;
+    let exact = timeRef.current;
+    if (useYouTube) {
+      const player = ytPlayerRef.current;
+      if (playing) onPlayingChangeRef.current(false);
+      try {
+        player?.pauseVideo();
+      } catch {
+        // Ignore pause failures.
+      }
+      try {
+        const t = player?.getCurrentTime();
+        if (typeof t === "number" && Number.isFinite(t)) exact = t;
+      } catch {
+        // Fall back to the mirrored clock.
+      }
+    } else {
+      const video = videoRef.current;
+      if (video) {
+        if (playing) video.pause();
+        if (Number.isFinite(video.currentTime)) exact = video.currentTime;
+      }
+      if (playing) onPlayingChangeRef.current(false);
+    }
+    onTimeChangeRef.current(exact);
+    onCaptureFrame(exact);
+  }, [onCaptureFrame, playing, useYouTube]);
 
   const clipStart = selectedClip ? selectedClip.start : 0;
   const clipEnd = selectedClip ? selectedClip.end : duration;
@@ -869,7 +904,21 @@ export function Preview({
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleCaptureFrame}
+              disabled={!onCaptureFrame || capturingFrame}
+              className="btn-secondary px-2.5 py-1.5 text-xs"
+              title="Capture the exact current paused frame and open it in the Thumbnail canvas editor"
+            >
+              {capturingFrame ? (
+                <Spinner className="h-3.5 w-3.5" />
+              ) : (
+                <Camera className="h-3.5 w-3.5" />
+              )}
+              {capturingFrame ? "Capturing…" : "Capture Current Frame"}
+            </button>
             <button
               type="button"
               onClick={onSetClipStart}

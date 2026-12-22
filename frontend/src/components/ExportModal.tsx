@@ -9,6 +9,7 @@ import {
   Download,
   Film,
   FolderOpen,
+  Image as ImageIcon,
   Layers,
   Link2,
   Music,
@@ -34,6 +35,7 @@ import type {
   ExportMode,
   ExportSettings,
   ProjectMusicEntry,
+  ThumbnailEntry,
   TransitionName,
   VerticalFill,
 } from "@/lib/types";
@@ -83,11 +85,13 @@ export interface ExportModalProps {
   exportError: string | null;
   exportResult: ExportJobResult | null;
   exports: ExportEntry[];
+  thumbnails?: ThumbnailEntry[];
   outputDir: string | null;
   exportsLoading: boolean;
   onStart: () => void;
   onDownloadSubtitles: (format: "srt" | "ass", clipId?: string | null) => Promise<boolean>;
   onDeleteExport: (filename: string) => Promise<boolean>;
+  onDeleteThumbnail: (filename: string) => Promise<boolean>;
   onOpenFolder: () => void;
   onRefreshExports: () => void;
 }
@@ -116,16 +120,20 @@ export function ExportModal({
   exportError,
   exportResult,
   exports,
+  thumbnails = [],
   outputDir,
   exportsLoading,
   onStart,
   onDownloadSubtitles,
   onDeleteExport,
+  onDeleteThumbnail,
   onOpenFolder,
   onRefreshExports,
 }: ExportModalProps) {
   const [confirmEntry, setConfirmEntry] = useState<ExportEntry | null>(null);
+  const [confirmThumb, setConfirmThumb] = useState<ThumbnailEntry | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deletingThumb, setDeletingThumb] = useState(false);
   const [subtitleBusy, setSubtitleBusy] = useState<string | null>(null);
   const musicInputRef = useRef<HTMLInputElement | null>(null);
   const [localMusicPath, setLocalMusicPath] = useState("");
@@ -195,6 +203,18 @@ export function ExportModal({
     } finally {
       setDeleting(false);
       setConfirmEntry(null);
+    }
+  };
+
+  const handleDeleteThumbnail = async () => {
+    if (!confirmThumb || deletingThumb) return;
+    const filename = confirmThumb.jpg_filename || confirmThumb.png_filename;
+    setDeletingThumb(true);
+    try {
+      await onDeleteThumbnail(filename);
+    } finally {
+      setDeletingThumb(false);
+      setConfirmThumb(null);
     }
   };
 
@@ -1346,6 +1366,128 @@ export function ExportModal({
                 </div>
               )}
             </section>
+
+            {/* saved thumbnails */}
+            <section className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ImageIcon className="h-3.5 w-3.5 text-accent-soft" />
+                  <span className="label">Saved thumbnails</span>
+                  <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                    {thumbnails.length}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onRefreshExports}
+                  disabled={exportsLoading}
+                  className="btn-ghost px-2 py-1 text-[11px]"
+                  title="Refresh saved thumbnails"
+                >
+                  <RefreshCw className={cn("h-3 w-3", exportsLoading && "animate-spin")} />
+                  Refresh
+                </button>
+              </div>
+              {thumbnails.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-white/10 bg-black/20 px-3 py-5 text-center">
+                  <ImageIcon className="mx-auto mb-2 h-5 w-5 text-slate-600" />
+                  <div className="text-xs font-medium text-slate-300">No thumbnails yet</div>
+                  <p className="mx-auto mt-1 max-w-[280px] text-[11px] leading-relaxed text-slate-500">
+                    Build one in the Thumbnails tab — exported PNG + JPG files will appear here
+                    alongside your clips.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid max-h-72 grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3">
+                  {thumbnails.map((entry) => {
+                    const previewUrl = entry.jpg_url || entry.png_url;
+                    return (
+                      <div
+                        key={entry.id || entry.jpg_filename}
+                        className="overflow-hidden rounded-xl border border-white/[0.06] bg-white/[0.025]"
+                      >
+                        {previewUrl ? (
+                          <a
+                            href={previewUrl}
+                            download={entry.jpg_filename}
+                            title={`Download ${entry.jpg_filename}`}
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={previewUrl}
+                              alt={entry.title || entry.jpg_filename}
+                              className="aspect-video w-full bg-black object-cover"
+                            />
+                          </a>
+                        ) : (
+                          <div className="flex aspect-video items-center justify-center bg-black/40 text-[10px] text-slate-500">
+                            Preview unavailable
+                          </div>
+                        )}
+                        <div className="space-y-1 p-2">
+                          <div
+                            className="truncate text-[11px] font-medium text-slate-100"
+                            title={entry.title || entry.jpg_filename}
+                          >
+                            {entry.title || entry.jpg_filename}
+                          </div>
+                          <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-slate-500">
+                            <span>
+                              {entry.width}×{entry.height}
+                            </span>
+                            <span>{entry.aspect === "shorts" ? "9:16" : "16:9"}</span>
+                            {entry.mode && <span>{entry.mode === "ai" ? "AI" : "Local"}</span>}
+                            {entry.created_at && <span>{shortDate(entry.created_at)}</span>}
+                            {entry.exists === false && (
+                              <span className="text-rose-300">files missing</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {entry.jpg_url && (
+                              <a
+                                href={entry.jpg_url}
+                                download={entry.jpg_filename}
+                                className={cn(
+                                  "btn-secondary flex-1 justify-center px-1.5 py-1 text-[10px]",
+                                  entry.jpg_exists === false && "pointer-events-none opacity-40",
+                                )}
+                                title={`Download JPG (${formatBytes(entry.jpg_size || 0)}, under 2 MB)`}
+                              >
+                                <Download className="h-3 w-3" />
+                                JPG
+                              </a>
+                            )}
+                            {entry.png_url && (
+                              <a
+                                href={entry.png_url}
+                                download={entry.png_filename}
+                                className={cn(
+                                  "btn-secondary flex-1 justify-center px-1.5 py-1 text-[10px]",
+                                  entry.png_exists === false && "pointer-events-none opacity-40",
+                                )}
+                                title={`Download PNG (${formatBytes(entry.png_size || 0)})`}
+                              >
+                                <Download className="h-3 w-3" />
+                                PNG
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setConfirmThumb(entry)}
+                              className="shrink-0 rounded-lg p-1.5 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300"
+                              title="Delete saved thumbnail"
+                              aria-label={`Delete thumbnail ${entry.jpg_filename}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           </div>
         </div>
       </Modal>
@@ -1365,6 +1507,23 @@ export function ExportModal({
           if (!deleting) setConfirmEntry(null);
         }}
         onConfirm={() => void handleDelete()}
+      />
+
+      <ConfirmDialog
+        open={!!confirmThumb}
+        title="Delete saved thumbnail?"
+        message={
+          <>
+            Delete <span className="font-semibold text-white">{confirmThumb?.title || confirmThumb?.jpg_filename}</span>{" "}
+            (PNG + JPG) from the thumbnails export folder? This cannot be undone.
+          </>
+        }
+        confirmLabel="Delete thumbnail"
+        busy={deletingThumb}
+        onCancel={() => {
+          if (!deletingThumb) setConfirmThumb(null);
+        }}
+        onConfirm={() => void handleDeleteThumbnail()}
       />
     </>
   );

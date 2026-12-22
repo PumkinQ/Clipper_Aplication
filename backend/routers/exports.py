@@ -30,6 +30,7 @@ from services.subtitle_ass import (
     write_ass,
     write_srt,
 )
+from services.thumbnail import list_project_thumbnails, thumbnails_output_dir
 
 router = APIRouter(tags=["exports"])
 
@@ -150,6 +151,8 @@ def list_exports(project_id: str) -> dict[str, Any]:
         "project_id": project_id,
         "output_dir": str(directory.resolve()),
         "exports": _serialize_exports(project),
+        "thumbnails": list_project_thumbnails(project_id, project),
+        "thumbnails_dir": str(thumbnails_output_dir(project_id).resolve()),
     }
 
 

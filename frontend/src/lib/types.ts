@@ -1,6 +1,8 @@
 // Shared API types for Clipper_Aplication.
 
 export type HardwareMode = "auto" | "cpu" | "cuda";
+export type TranscribeEngine = "local" | "groq" | "gemini";
+export type CloudTranscribeEngine = "groq" | "gemini";
 export type SourceType = "youtube" | "local_path" | "upload";
 export type ExportMode = "individual" | "merged";
 export type AspectRatio = "original" | "vertical";
@@ -24,9 +26,22 @@ export interface AppConfig {
   encoder_quality: number;
   whisper_model: string;
   whisper_language: string;
+  transcription_engine: TranscribeEngine;
+  groq_api_key: string;
+  gemini_api_key: string;
+  gemini_image_model: string;
+  openai_api_key: string;
+  fal_api_key: string;
   ffmpeg_path: string;
   ffprobe_path: string;
   ytdlp_path: string;
+}
+
+export interface TranscriptionTestResult {
+  ok: boolean;
+  engine: TranscribeEngine;
+  model?: string | null;
+  message: string;
 }
 
 export interface EffectiveSettings {
@@ -117,6 +132,7 @@ export interface CaptionDoc {
   language: string;
   language_probability?: number;
   segments: CaptionSegment[];
+  engine?: string;
   model: string;
   device: string;
   compute_type?: string;
@@ -276,6 +292,8 @@ export interface ExportsListing {
   project_id: string;
   output_dir: string;
   exports: ExportEntry[];
+  thumbnails?: ThumbnailEntry[];
+  thumbnails_dir?: string;
 }
 
 export interface ExportJobResult {
@@ -424,6 +442,7 @@ export interface ExportRequestPayload extends ExportSettings {
 
 export interface TranscribeRequest {
   clip_ids?: string[] | null;
+  engine?: TranscribeEngine | null;
   model_size?: string | null;
   language?: string;
   use_vad?: boolean;
@@ -456,4 +475,181 @@ export interface DetectionResult {
   heatmap_cells: number;
   duration: number;
   params: DetectionParams;
+}
+
+// ------------------------------------------------------- thumbnail generator
+export type ThumbnailAspect = "youtube" | "shorts";
+export type ThumbnailMode = "ai" | "local";
+
+export interface ThumbnailAsset {
+  asset: string;
+  url: string;
+  width?: number | null;
+  height?: number | null;
+  time?: number;
+  clip_time?: number;
+  score?: number;
+  rank?: number;
+  best_rank?: number;
+  id?: string;
+  kind?: string;
+  method?: string;
+  aspect?: string;
+  source_asset?: string;
+  provider?: string;
+  model?: string;
+  used_face?: boolean;
+  references?: string[];
+  prompt?: string;
+  settings?: Record<string, number>;
+}
+
+export interface ThumbnailFramesResponse {
+  project_id: string;
+  clip_id: string;
+  clip_start: number;
+  clip_end: number;
+  count: number;
+  frames: ThumbnailAsset[];
+}
+
+export interface ThumbnailStyleReference {
+  filename: string;
+  url: string;
+  size: number;
+  width?: number | null;
+  height?: number | null;
+  modified_at?: string;
+}
+
+export interface ThumbnailLocalSettings {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  vignette: number;
+  blur: number;
+}
+
+export interface ThumbnailSubjectSettings {
+  enabled: boolean;
+  asset: string | null;
+  url: string | null;
+  x: number;
+  y: number;
+  scale: number;
+  rotation: number;
+  flipX: boolean;
+  outlineColor: string;
+  outlineWidth: number;
+  glowColor: string;
+  glowSize: number;
+  shadowBlur: number;
+  shadowOffsetX: number;
+  shadowOffsetY: number;
+}
+
+export interface ThumbnailTextLayer {
+  id: string;
+  kind: "text";
+  name?: string;
+  text: string;
+  x: number;
+  y: number;
+  rotation: number;
+  fontFamily: string;
+  fontSize: number;
+  bold: boolean;
+  italic: boolean;
+  uppercase: boolean;
+  fillType: "solid" | "gradient";
+  fillColor: string;
+  gradientFrom: string;
+  gradientTo: string;
+  strokeColor: string;
+  strokeWidth: number;
+  shadowColor: string;
+  shadowBlur: number;
+  shadowOffsetX: number;
+  shadowOffsetY: number;
+  highlightEnabled: boolean;
+  highlightColor: string;
+  highlightPadding: number;
+  lineHeight: number;
+  opacity: number;
+}
+
+export type ThumbnailGraphicType = "arrow" | "circle" | "badge";
+
+export interface ThumbnailGraphicLayer {
+  id: string;
+  kind: "graphic";
+  name?: string;
+  type: ThumbnailGraphicType;
+  label: string;
+  x: number;
+  y: number;
+  rotation: number;
+  width: number;
+  height: number;
+  fillColor: string;
+  strokeColor: string;
+  strokeWidth: number;
+  opacity: number;
+}
+
+export type ThumbnailLayer = ThumbnailTextLayer | ThumbnailGraphicLayer;
+
+export interface ThumbnailBaseSettings {
+  asset: string | null;
+  url: string | null;
+  zoom: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+export interface ThumbnailSpec {
+  aspect: ThumbnailAspect;
+  mode: ThumbnailMode;
+  base: ThumbnailBaseSettings;
+  local: ThumbnailLocalSettings;
+  subject: ThumbnailSubjectSettings;
+  layers: ThumbnailLayer[];
+  prompt: string;
+}
+
+export interface ThumbnailPreset {
+  id: string;
+  name: string;
+  spec: ThumbnailSpec;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ThumbnailEntry {
+  id?: string;
+  project_id?: string;
+  base_name?: string;
+  aspect: ThumbnailAspect;
+  width: number;
+  height: number;
+  mode?: string;
+  title?: string;
+  clip_id?: string | null;
+  png_filename: string;
+  jpg_filename: string;
+  png_size?: number;
+  jpg_size?: number;
+  png_url?: string;
+  jpg_url?: string;
+  png_exists?: boolean;
+  jpg_exists?: boolean;
+  exists?: boolean;
+  created_at?: string;
+  spec?: ThumbnailSpec;
+}
+
+export interface ThumbnailsListing {
+  project_id: string;
+  output_dir: string;
+  thumbnails: ThumbnailEntry[];
 }

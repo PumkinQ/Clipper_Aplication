@@ -19,6 +19,9 @@ backend/logs/
 backend/fonts/*
 !backend/fonts/.gitkeep
 !backend/fonts/README.md
+backend/thumbnail_styles/*
+!backend/thumbnail_styles/.gitkeep
+backend/thumbnail_presets.json
 *.log
 
 # Electron desktop build output

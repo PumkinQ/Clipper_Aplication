@@ -1,7 +1,9 @@
 import type {
   CaptionStyle,
+  CloudTranscribeEngine,
   DetectionParams,
   ExportSettings,
+  TranscribeEngine,
   TransitionName,
 } from "./types";
 
@@ -74,20 +76,43 @@ export const TRANSITIONS: Array<{ value: TransitionName; label: string; descript
 ];
 
 export const WHISPER_MODELS = [
-  { value: "tiny", label: "Tiny — fastest" },
-  { value: "base", label: "Base — fast" },
-  { value: "small", label: "Small — good Indonesian accuracy" },
+  { value: "auto", label: "Auto — Small (CPU) / Large v3 Turbo (GPU)" },
+  { value: "small", label: "Small — recommended on CPU" },
   { value: "medium", label: "Medium — high accuracy, slower" },
-  { value: "large-v3-turbo", label: "Large v3 Turbo — best accuracy" },
+  { value: "large-v3-turbo", label: "Large v3 Turbo — best accuracy (GPU)" },
+  { value: "tiny", label: "Tiny — fastest, low accuracy" },
+  { value: "base", label: "Base — fast, low accuracy" },
 ];
 
 export const WHISPER_LANGUAGES = [
-  { value: "id", label: "Indonesian (id) — default" },
-  { value: "auto", label: "Auto detect" },
+  { value: "id", label: "Indonesian (id)" },
   { value: "en", label: "English (en)" },
+  { value: "auto", label: "Auto detect" },
+];
+
+export const CLOUD_ENGINES: Array<{
+  value: CloudTranscribeEngine;
+  label: string;
+  model: string;
+  hint: string;
+}> = [
+  {
+    value: "gemini",
+    label: "Gemini API",
+    model: "gemini-2.5-flash",
+    hint: "Great for casual Indonesian slang, noisy audio and code-switching. Uses structured JSON word timestamps.",
+  },
+  {
+    value: "groq",
+    label: "Groq Whisper",
+    model: "whisper-large-v3-turbo",
+    hint: "Fast Whisper large-v3-turbo in the cloud with word-level timestamps.",
+  },
 ];
 
 export interface TranscribeOptions {
+  engine: TranscribeEngine;
+  cloud_provider: CloudTranscribeEngine;
   model_size: string;
   language: string;
   use_vad: boolean;
@@ -95,7 +120,9 @@ export interface TranscribeOptions {
 }
 
 export const DEFAULT_TRANSCRIBE_OPTIONS: TranscribeOptions = {
-  model_size: "small",
+  engine: "local",
+  cloud_provider: "groq",
+  model_size: "auto",
   language: "id",
   use_vad: true,
   initial_prompt: "",
