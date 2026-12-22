@@ -1,0 +1,334 @@
+// Typed API client. All requests go to relative /api/* which Next.js rewrites
+// to the FastAPI backend (BACKEND_URL, default http://127.0.0.1:8000).
+
+import type {
+  AppConfig,
+  CaptionDoc,
+  CaptionSegment,
+  Clip,
+  DetectionParams,
+  DetectionResult,
+  ExportRequestPayload,
+  ExportSettings,
+  ExportsListing,
+  ExportEntry,
+  FontsResponse,
+  HardwarePayload,
+  Job,
+  JobAccepted,
+  Project,
+  ProjectSummary,
+  TranscribeRequest,
+  WaveformResponse,
+  YoutubeInfo,
+} from "./types";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+function extractDetail(data: unknown, fallback: string): string {
+  if (!data || typeof data !== "object") return fallback;
+  const detail = (data as { detail?: unknown }).detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (item && typeof item === "object") {
+          const loc = Array.isArray((item as { loc?: unknown }).loc)
+            ? ((item as { loc: unknown[] }).loc.filter((p) => p !== "body").join("."))
+            : "";
+          const msg = (item as { msg?: unknown }).msg;
+          return `${loc ? `${loc}: ` : ""}${typeof msg === "string" ? msg : JSON.stringify(item)}`;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    if (parts.length) return parts.join("; ");
+  }
+  return fallback;
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const isForm = typeof FormData !== "undefined" && options.body instanceof FormData;
+  const headers: Record<string, string> = {
+    ...(options.body && !isForm ? { "Content-Type": "application/json" } : {}),
+    ...((options.headers as Record<string, string> | undefined) || {}),
+  };
+  let response: Response;
+  try {
+    response = await fetch(path, { ...options, headers, cache: "no-store" });
+  } catch {
+    throw new ApiError(
+      "Cannot reach the backend API. Make sure the FastAPI server is running on http://127.0.0.1:8000.",
+      0,
+    );
+  }
+  const text = await response.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+  if (!response.ok) {
+    throw new ApiError(extractDetail(data, `Request failed (${response.status})`), response.status);
+  }
+  return data as T;
+}
+
+// ----------------------------------------------------------------- system
+export function getHardware(force = false): Promise<HardwarePayload> {
+  return request<HardwarePayload>(`/api/system/hardware${force ? "?force=true" : ""}`);
+}
+
+export function updateConfig(patch: Partial<AppConfig>): Promise<HardwarePayload> {
+  return request<HardwarePayload>("/api/system/config", {
+    method: "PUT",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function getFonts(): Promise<FontsResponse> {
+  return request<FontsResponse>("/api/fonts");
+}
+
+// ----------------------------------------------------------------- jobs
+export function getJob(jobId: string): Promise<Job> {
+  return request<Job>(`/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export function cancelJob(jobId: string): Promise<{ cancelled: boolean; job: Job }> {
+  return request<{ cancelled: boolean; job: Job }>(`/api/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+}
+
+/** Poll a background job until it finishes. */
+export async function waitForJob(
+  jobId: string,
+  onUpdate?: (job: Job) => void,
+  options: { intervalMs?: number; signal?: AbortSignal } = {},
+): Promise<Job> {
+  const interval = options.intervalMs ?? 500;
+  let transientFailures = 0;
+  for (;;) {
+    if (options.signal?.aborted) {
+      throw new Error("Job polling was cancelled");
+    }
+    try {
+      const job = await getJob(jobId);
+      transientFailures = 0;
+      onUpdate?.(job);
+      if (job.status === "completed" || job.status === "failed") {
+        return job;
+      }
+    } catch (error) {
+      transientFailures += 1;
+      if (transientFailures >= 8) throw error;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, interval));
+  }
+}
+
+// ----------------------------------------------------------------- projects
+export function listProjects(): Promise<ProjectSummary[]> {
+  return request<ProjectSummary[]>("/api/projects");
+}
+
+export function getProject(projectId: string): Promise<Project> {
+  return request<Project>(`/api/projects/${encodeURIComponent(projectId)}`);
+}
+
+export function deleteProject(projectId: string): Promise<{ deleted: boolean; id: string }> {
+  return request<{ deleted: boolean; id: string }>(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function getYoutubeInfo(url: string): Promise<YoutubeInfo> {
+  return request<YoutubeInfo>("/api/projects/youtube/info", {
+    method: "POST",
+    body: JSON.stringify({ url }),
+  });
+}
+
+export function createFromYoutube(url: string): Promise<JobAccepted> {
+  return request<JobAccepted>("/api/projects/youtube", {
+    method: "POST",
+    body: JSON.stringify({ url }),
+  });
+}
+
+export function createFromLocalPath(path: string): Promise<JobAccepted> {
+  return request<JobAccepted>("/api/projects/local", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
+export function uploadVideo(
+  file: File,
+  title: string | undefined,
+  onProgress?: (fraction: number) => void,
+): Promise<JobAccepted> {
+  return new Promise<JobAccepted>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/projects/upload");
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) {
+        onProgress(event.loaded / event.total);
+      }
+    };
+    xhr.onerror = () => reject(new ApiError("Upload failed: network error while uploading the file.", 0));
+    xhr.onload = () => {
+      let data: unknown = null;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        data = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data) {
+        resolve(data as JobAccepted);
+      } else {
+        reject(new ApiError(extractDetail(data, `Upload failed (${xhr.status})`), xhr.status));
+      }
+    };
+    const form = new FormData();
+    form.append("file", file);
+    if (title && title.trim()) form.append("title", title.trim());
+    xhr.send(form);
+  });
+}
+
+export function getWaveform(projectId: string, points?: number): Promise<WaveformResponse> {
+  const query = points ? `?points=${Math.round(points)}` : "";
+  return request<WaveformResponse>(`/api/projects/${encodeURIComponent(projectId)}/waveform${query}`);
+}
+
+// ----------------------------------------------------------------- clips
+export function detectHighlights(
+  projectId: string,
+  params: DetectionParams,
+): Promise<JobAccepted> {
+  return request<JobAccepted>(`/api/projects/${encodeURIComponent(projectId)}/clips/detect`, {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export function saveClips(
+  projectId: string,
+  clips: Clip[],
+): Promise<{ clips: Clip[]; captions: Record<string, CaptionDoc> }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/clips`, {
+    method: "PUT",
+    body: JSON.stringify({ clips }),
+  });
+}
+
+export function addClip(
+  projectId: string,
+  clip: { start: number; end: number; label?: string; score?: number; selected?: boolean },
+): Promise<{ clip: Clip; clips: Clip[] }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/clips`, {
+    method: "POST",
+    body: JSON.stringify(clip),
+  });
+}
+
+export function patchClip(
+  projectId: string,
+  clipId: string,
+  patch: Partial<Pick<Clip, "start" | "end" | "selected" | "label" | "score">>,
+): Promise<{ clip: Clip; clips: Clip[] }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteClip(projectId: string, clipId: string): Promise<{ clips: Clip[] }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}`, {
+    method: "DELETE",
+  });
+}
+
+// ----------------------------------------------------------------- captions
+export function startTranscription(
+  projectId: string,
+  payload: TranscribeRequest,
+): Promise<JobAccepted> {
+  return request<JobAccepted>(`/api/projects/${encodeURIComponent(projectId)}/transcribe`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateClipCaptions(
+  projectId: string,
+  clipId: string,
+  payload: { segments: CaptionSegment[]; language?: string },
+): Promise<{ clip_id: string; caption: CaptionDoc }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/captions`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteClipCaptions(
+  projectId: string,
+  clipId: string,
+): Promise<{ removed: boolean; clip_id: string }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/captions`, {
+    method: "DELETE",
+  });
+}
+
+// ----------------------------------------------------------------- exports
+export function startExport(
+  projectId: string,
+  settings: ExportSettings,
+  style: ExportRequestPayload["style"],
+  clipIds?: string[] | null,
+  captionsEnabled?: boolean,
+): Promise<JobAccepted> {
+  const payload: ExportRequestPayload = {
+    ...settings,
+    captions_enabled: captionsEnabled ?? settings.captions_enabled,
+    clip_ids: clipIds ?? null,
+    style,
+  };
+  return request<JobAccepted>(`/api/projects/${encodeURIComponent(projectId)}/export`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function listExports(projectId: string): Promise<ExportsListing> {
+  return request<ExportsListing>(`/api/projects/${encodeURIComponent(projectId)}/exports`);
+}
+
+export function deleteExport(
+  projectId: string,
+  filename: string,
+): Promise<{ deleted: boolean; filename: string; exports: ExportEntry[] }> {
+  return request(`/api/exports/${encodeURIComponent(projectId)}/${encodeURIComponent(filename)}`, {
+    method: "DELETE",
+  });
+}
+
+export function openExportFolder(projectId: string): Promise<{ opened: boolean; path: string; message?: string }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/exports/open`, {
+    method: "POST",
+  });
+}
+
+export type { DetectionResult, Job, JobAccepted };

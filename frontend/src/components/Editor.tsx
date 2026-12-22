@@ -1,0 +1,1178 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Captions,
+  Film,
+  FolderOpen,
+  Palette,
+  Rocket,
+  Scissors,
+  Upload,
+  Youtube,
+} from "lucide-react";
+import { useLocalStorageState } from "@/hooks/useLocalStorageState";
+import {
+  addClip,
+  deleteClip,
+  deleteClipCaptions,
+  deleteExport,
+  detectHighlights,
+  getFonts,
+  getProject,
+  getWaveform,
+  listExports,
+  openExportFolder,
+  patchClip,
+  startExport,
+  startTranscription,
+  updateClipCaptions,
+  waitForJob,
+} from "@/lib/api";
+import {
+  DEFAULT_CAPTION_STYLE,
+  DEFAULT_DETECTION_PARAMS,
+  DEFAULT_EXPORT_SETTINGS,
+  DEFAULT_TRANSCRIBE_OPTIONS,
+  DETECTION_STORAGE_KEY,
+  STYLE_STORAGE_KEY,
+  TRANSCRIBE_STORAGE_KEY,
+  type TranscribeOptions,
+} from "@/lib/defaults";
+import { clamp, cn, errorMessage, formatClock, formatDuration, round } from "@/lib/format";
+import type {
+  CaptionDoc,
+  CaptionSegment,
+  CaptionStyle,
+  Clip,
+  DetectionParams,
+  DetectionResult,
+  ExportEntry,
+  ExportJobResult,
+  ExportSettings,
+  FontsResponse,
+  Job,
+  Project,
+  SourceType,
+} from "@/lib/types";
+import { CaptionsPanel } from "./CaptionsPanel";
+import { ClipList } from "./ClipList";
+import { ExportModal } from "./ExportModal";
+import { Preview } from "./Preview";
+import { StylePanel } from "./StylePanel";
+import { SystemBar } from "./SystemBar";
+import { ToastStack, useToasts } from "./Toasts";
+import { Spinner } from "./ui";
+
+const EXPORT_SETTINGS_STORAGE_KEY = "clipper.exportSettings.v1";
+const MIN_CLIP_LENGTH = 0.5;
+const NEW_CLIP_TARGET_LENGTH = 5;
+
+const SOURCE_META: Record<SourceType, { label: string; icon: React.ReactNode }> = {
+  youtube: { label: "YouTube", icon: <Youtube className="h-3 w-3" /> },
+  upload: { label: "Upload", icon: <Upload className="h-3 w-3" /> },
+  local_path: { label: "Local file", icon: <FolderOpen className="h-3 w-3" /> },
+};
+
+type RightTab = "captions" | "style";
+
+function jobActive(job: Job | null): boolean {
+  return !!job && (job.status === "queued" || job.status === "running");
+}
+
+interface TimeGap {
+  start: number;
+  end: number;
+}
+
+/** Free (unclipped) intervals of the source video, in chronological order. */
+function freeGaps(clips: Clip[], duration: number): TimeGap[] {
+  const sorted = [...clips].sort((a, b) => a.start - b.start);
+  const gaps: TimeGap[] = [];
+  let cursor = 0;
+  for (const clip of sorted) {
+    if (clip.start - cursor >= MIN_CLIP_LENGTH) {
+      gaps.push({ start: cursor, end: clip.start });
+    }
+    cursor = Math.max(cursor, clip.end);
+  }
+  if (duration - cursor >= MIN_CLIP_LENGTH) {
+    gaps.push({ start: cursor, end: duration });
+  }
+  return gaps;
+}
+
+export function Editor({ projectId }: { projectId: string }) {
+  const { toasts, push, dismiss } = useToasts();
+  const mountedRef = useRef(true);
+
+  // ------------------------------------------------------------------ state
+  const [project, setProject] = useState<Project | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [peaks, setPeaks] = useState<number[] | null>(null);
+
+  const [fonts, setFonts] = useState<FontsResponse | null>(null);
+  const [fontsLoading, setFontsLoading] = useState(false);
+
+  const [exportsList, setExportsList] = useState<ExportEntry[]>([]);
+  const [outputDir, setOutputDir] = useState<string | null>(null);
+  const [exportsLoading, setExportsLoading] = useState(false);
+
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [rightTab, setRightTab] = useState<RightTab>("captions");
+
+  const [captionStyle, setCaptionStyle] = useLocalStorageState<CaptionStyle>(
+    STYLE_STORAGE_KEY,
+    DEFAULT_CAPTION_STYLE,
+  );
+  const [detectionParams, setDetectionParams] = useLocalStorageState<DetectionParams>(
+    DETECTION_STORAGE_KEY,
+    DEFAULT_DETECTION_PARAMS,
+  );
+  const [transcribeOptions, setTranscribeOptions] = useLocalStorageState<TranscribeOptions>(
+    TRANSCRIBE_STORAGE_KEY,
+    DEFAULT_TRANSCRIBE_OPTIONS,
+  );
+  const [exportSettings, setExportSettings] = useLocalStorageState<ExportSettings>(
+    EXPORT_SETTINGS_STORAGE_KEY,
+    DEFAULT_EXPORT_SETTINGS,
+  );
+
+  const [detectJob, setDetectJob] = useState<Job | null>(null);
+  const [transcribeJob, setTranscribeJob] = useState<Job | null>(null);
+  const detectRunningRef = useRef(false);
+  const transcribeRunningRef = useRef(false);
+
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportRunning, setExportRunning] = useState(false);
+  const [exportJob, setExportJob] = useState<Job | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<ExportJobResult | null>(null);
+  const exportRunningRef = useRef(false);
+
+  const [adding, setAdding] = useState(false);
+
+  // ------------------------------------------------------------------ data loaders
+  const fetchFonts = useCallback(async () => {
+    setFontsLoading(true);
+    try {
+      const data = await getFonts();
+      if (mountedRef.current) setFonts(data);
+    } catch {
+      // Fonts are optional for browsing; exports fall back to Arial.
+    } finally {
+      if (mountedRef.current) setFontsLoading(false);
+    }
+  }, []);
+
+  const fetchWaveform = useCallback(async () => {
+    try {
+      const data = await getWaveform(projectId);
+      if (mountedRef.current) setPeaks(Array.isArray(data?.peaks) ? data.peaks : []);
+    } catch {
+      if (mountedRef.current) setPeaks([]);
+    }
+  }, [projectId]);
+
+  const fetchExports = useCallback(async () => {
+    setExportsLoading(true);
+    try {
+      const listing = await listExports(projectId);
+      if (!mountedRef.current) return;
+      setExportsList(listing.exports || []);
+      setOutputDir(listing.output_dir || null);
+    } catch {
+      // Non-fatal: keep whatever list we already have.
+    } finally {
+      if (mountedRef.current) setExportsLoading(false);
+    }
+  }, [projectId]);
+
+  const refreshProject = useCallback(async (): Promise<Project | null> => {
+    try {
+      const fresh = await getProject(projectId);
+      if (mountedRef.current) setProject(fresh);
+      return fresh;
+    } catch {
+      return null;
+    }
+  }, [projectId]);
+
+  // Initial load.
+  useEffect(() => {
+    mountedRef.current = true;
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    setProject(null);
+    setPeaks(null);
+    setSelectedClipId(null);
+    setCurrentTime(0);
+    setPlaying(false);
+
+    void (async () => {
+      try {
+        const fresh = await getProject(projectId);
+        if (cancelled) return;
+        setProject(fresh);
+        void fetchFonts();
+        void fetchExports();
+        if (fresh.status === "ready") void fetchWaveform();
+      } catch (err) {
+        if (!cancelled) setLoadError(errorMessage(err));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      mountedRef.current = false;
+    };
+  }, [projectId, fetchFonts, fetchExports, fetchWaveform]);
+
+  // Poll while the project is still downloading / processing.
+  const projectStatus = project?.status;
+  useEffect(() => {
+    if (!projectStatus || projectStatus === "ready" || projectStatus === "error") return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const fresh = await getProject(projectId);
+        if (cancelled || !mountedRef.current) return;
+        setProject((prev) => {
+          if (prev && prev.status === fresh.status && prev.status !== "ready") {
+            // Keep identity stable while nothing meaningful changed.
+            return { ...prev, ...fresh };
+          }
+          return fresh;
+        });
+        if (fresh.status === "ready") {
+          setPeaks(null);
+          void fetchWaveform();
+          void fetchExports();
+        }
+      } catch {
+        // Transient error; keep polling.
+      }
+    };
+    const timer = window.setInterval(() => void tick(), 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [projectStatus, projectId, fetchWaveform, fetchExports]);
+
+  // ------------------------------------------------------------------ derived state
+  const clips = useMemo(() => project?.clips ?? [], [project]);
+  const captions = useMemo(() => project?.captions ?? {}, [project]);
+  const selectedClip = useMemo(
+    () => clips.find((clip) => clip.id === selectedClipId) ?? null,
+    [clips, selectedClipId],
+  );
+  const selectedCaption: CaptionDoc | undefined = selectedClipId ? captions[selectedClipId] : undefined;
+  const selectedClipCount = useMemo(() => clips.filter((clip) => clip.selected).length, [clips]);
+  const gaps = useMemo(
+    () => freeGaps(clips, project?.duration ?? 0),
+    [clips, project?.duration],
+  );
+  const canAddClip = gaps.length > 0;
+
+  const detecting = jobActive(detectJob);
+  const detectingRef = useRef(detecting);
+  detectingRef.current = detecting;
+  const transcribing = jobActive(transcribeJob);
+  const transcribingRef = useRef(transcribing);
+  transcribingRef.current = transcribing;
+
+  const busy = detecting || transcribing || exportRunning;
+
+  // Keep a valid clip selected; jump the playhead to it when selection changes.
+  useEffect(() => {
+    if (!project || project.status !== "ready") return;
+    if (selectedClipId && clips.some((clip) => clip.id === selectedClipId)) return;
+    const next = [...clips].sort((a, b) => a.start - b.start)[0] ?? null;
+    setSelectedClipId(next ? next.id : null);
+    setCurrentTime(next ? next.start : 0);
+    setPlaying(false);
+  }, [project, clips, selectedClipId]);
+
+  // Space toggles playback when focus is not in a form control or dialog.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") return;
+      if (event.repeat) return;
+      const target = event.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          tag === "BUTTON" ||
+          tag === "A" ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+      if (document.querySelector('[role="dialog"]')) return;
+      if (!project || project.status !== "ready") return;
+      event.preventDefault();
+      setPlaying((value) => !value);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [project]);
+
+  // ------------------------------------------------------------------ callbacks: settings
+  const handleStyleChange = useCallback(
+    (patch: Partial<CaptionStyle>) => {
+      setCaptionStyle((prev) => ({ ...prev, ...patch }));
+    },
+    [setCaptionStyle],
+  );
+
+  const handleResetStyle = useCallback(() => {
+    setCaptionStyle({ ...DEFAULT_CAPTION_STYLE });
+  }, [setCaptionStyle]);
+
+  const handleDetectionChange = useCallback(
+    (patch: Partial<DetectionParams>) => {
+      setDetectionParams((prev) => ({ ...prev, ...patch }));
+    },
+    [setDetectionParams],
+  );
+
+  const handleTranscribeOptionsChange = useCallback(
+    (patch: Partial<TranscribeOptions>) => {
+      setTranscribeOptions((prev) => ({ ...prev, ...patch }));
+    },
+    [setTranscribeOptions],
+  );
+
+  const handleExportSettingsChange = useCallback(
+    (patch: Partial<ExportSettings>) => {
+      setExportSettings((prev) => ({ ...prev, ...patch }));
+    },
+    [setExportSettings],
+  );
+
+  // ------------------------------------------------------------------ callbacks: clips
+  const handleSeek = useCallback(
+    (time: number) => {
+      setCurrentTime(clamp(time, 0, project?.duration ?? 0));
+    },
+    [project?.duration],
+  );
+
+  const handleSelectClip = useCallback(
+    (clipId: string) => {
+      const clip = clips.find((item) => item.id === clipId);
+      if (!clip) return;
+      setSelectedClipId(clipId);
+      setCurrentTime(clip.start);
+      setPlaying(false);
+    },
+    [clips],
+  );
+
+  const handleTrimClip = useCallback(
+    async (clipId: string, start: number, end: number): Promise<boolean> => {
+      if (!project) return false;
+      if (detectingRef.current || transcribingRef.current || exportRunningRef.current) {
+        push("warning", "Wait for the running job to finish before trimming clips.");
+        return false;
+      }
+      const clip = project.clips.find((item) => item.id === clipId);
+      if (!clip) return false;
+      const duration = project.duration || 0;
+      const nextStart = round(clamp(start, 0, duration), 3);
+      const nextEnd = round(clamp(end, 0, duration), 3);
+      if (nextEnd - nextStart < MIN_CLIP_LENGTH) {
+        push("warning", `Clips must be at least ${MIN_CLIP_LENGTH} seconds long.`);
+        return false;
+      }
+      const overlap = project.clips.find(
+        (other) =>
+          other.id !== clipId && nextStart < other.end - 0.011 && nextEnd > other.start + 0.011,
+      );
+      if (overlap) {
+        push(
+          "warning",
+          `Clips cannot overlap — "${overlap.label}" covers ${formatClock(overlap.start, true)}–${formatClock(
+            overlap.end,
+            true,
+          )}.`,
+        );
+        return false;
+      }
+      if (Math.abs(nextStart - clip.start) < 0.001 && Math.abs(nextEnd - clip.end) < 0.001) {
+        return true;
+      }
+      try {
+        const res = await patchClip(project.id, clipId, { start: nextStart, end: nextEnd });
+        if (!mountedRef.current) return true;
+        setProject((prev) => (prev ? { ...prev, clips: res.clips } : prev));
+        if (clipId === selectedClipId) {
+          setCurrentTime((value) => clamp(value, nextStart, nextEnd));
+          setPlaying((value) => {
+            if (value && currentTime >= nextEnd - 0.02) return false;
+            return value;
+          });
+        }
+        return true;
+      } catch (err) {
+        push("error", errorMessage(err));
+        return false;
+      }
+    },
+    [project, selectedClipId, currentTime, push],
+  );
+
+  const handleRenameClip = useCallback(
+    async (clipId: string, label: string) => {
+      if (!project) return;
+      const trimmed = label.trim().slice(0, 80);
+      if (!trimmed) return;
+      try {
+        const res = await patchClip(project.id, clipId, { label: trimmed });
+        if (mountedRef.current) {
+          setProject((prev) => (prev ? { ...prev, clips: res.clips } : prev));
+        }
+      } catch (err) {
+        push("error", errorMessage(err));
+      }
+    },
+    [project, push],
+  );
+
+  const handleToggleClipSelected = useCallback(
+    async (clipId: string) => {
+      if (!project) return;
+      const clip = project.clips.find((item) => item.id === clipId);
+      if (!clip) return;
+      const next = !clip.selected;
+      setProject((prev) =>
+        prev
+          ? {
+              ...prev,
+              clips: prev.clips.map((item) =>
+                item.id === clipId ? { ...item, selected: next } : item,
+              ),
+            }
+          : prev,
+      );
+      try {
+        const res = await patchClip(project.id, clipId, { selected: next });
+        if (mountedRef.current) {
+          setProject((prev) => (prev ? { ...prev, clips: res.clips } : prev));
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setProject((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  clips: prev.clips.map((item) =>
+                    item.id === clipId ? { ...item, selected: clip.selected } : item,
+                  ),
+                }
+              : prev,
+          );
+        }
+        push("error", errorMessage(err));
+      }
+    },
+    [project, push],
+  );
+
+  const handleDeleteClip = useCallback(
+    async (clipId: string) => {
+      if (!project) return;
+      if (detectingRef.current || transcribingRef.current || exportRunningRef.current) {
+        push("warning", "Wait for the running job to finish before deleting clips.");
+        return;
+      }
+      const clip = project.clips.find((item) => item.id === clipId);
+      try {
+        const res = await deleteClip(project.id, clipId);
+        if (!mountedRef.current) return;
+        setProject((prev) => {
+          if (!prev) return prev;
+          const nextCaptions = { ...(prev.captions || {}) };
+          delete nextCaptions[clipId];
+          return { ...prev, clips: res.clips, captions: nextCaptions };
+        });
+        if (selectedClipId === clipId) setPlaying(false);
+        push("success", `Deleted "${clip?.label || "clip"}".`);
+      } catch (err) {
+        push("error", errorMessage(err));
+      }
+    },
+    [project, selectedClipId, push],
+  );
+
+  const handleAddClip = useCallback(async () => {
+    if (!project || adding) return;
+    if (detectingRef.current || transcribingRef.current || exportRunningRef.current) {
+      push("warning", "Wait for the running job to finish before adding clips.");
+      return;
+    }
+    const allGaps = freeGaps(project.clips, project.duration || 0);
+    if (!allGaps.length) {
+      push("warning", "No free gap long enough for another clip.");
+      return;
+    }
+    const preferred = currentTime;
+    const containing = allGaps.find(
+      (gap) => preferred >= gap.start - 0.001 && preferred <= gap.end - MIN_CLIP_LENGTH,
+    );
+    const largest = allGaps.reduce((best, gap) =>
+      gap.end - gap.start > best.end - best.start ? gap : best,
+    );
+    const target = allGaps.find((gap) => gap.end - gap.start >= NEW_CLIP_TARGET_LENGTH) ?? largest;
+    const gap = containing ?? target;
+    let start = gap.start;
+    if (containing) {
+      const desired = Math.min(NEW_CLIP_TARGET_LENGTH, gap.end - gap.start);
+      start = gap.end - preferred >= desired ? preferred : gap.start;
+    }
+    start = round(clamp(start, gap.start, gap.end - MIN_CLIP_LENGTH), 3);
+    let end = round(Math.min(gap.end, start + NEW_CLIP_TARGET_LENGTH), 3);
+    if (end - start < MIN_CLIP_LENGTH) {
+      end = round(Math.min(gap.end, start + MIN_CLIP_LENGTH), 3);
+    }
+    if (end - start < MIN_CLIP_LENGTH) {
+      start = round(gap.start, 3);
+      end = round(Math.min(gap.end, start + NEW_CLIP_TARGET_LENGTH), 3);
+    }
+    setAdding(true);
+    try {
+      const res = await addClip(project.id, {
+        start,
+        end,
+        label: `Custom clip ${project.clips.length + 1}`,
+      });
+      if (!mountedRef.current) return;
+      setProject((prev) => (prev ? { ...prev, clips: res.clips } : prev));
+      setSelectedClipId(res.clip.id);
+      setCurrentTime(res.clip.start);
+      setPlaying(false);
+      push("success", `Added "${res.clip.label}" (${formatDuration(res.clip.end - res.clip.start)}).`);
+    } catch (err) {
+      push("error", errorMessage(err));
+    } finally {
+      if (mountedRef.current) setAdding(false);
+    }
+  }, [project, adding, currentTime, push]);
+
+  // ------------------------------------------------------------------ callbacks: jobs
+  const handleDetect = useCallback(async () => {
+    if (!project || detectingRef.current) return;
+    if (project.status !== "ready") return;
+    detectingRef.current = true;
+    setPlaying(false);
+    setDetectJob({
+      id: "pending",
+      type: "detect_highlights",
+      project_id: project.id,
+      status: "queued",
+      progress: 0,
+      message: "Starting highlight detection…",
+      result: null,
+      error: null,
+      created_at: Date.now() / 1000,
+      started_at: null,
+      finished_at: null,
+    });
+    try {
+      const accepted = await detectHighlights(project.id, detectionParams);
+      if (mountedRef.current) setDetectJob(accepted.job);
+      const final = await waitForJob(
+        accepted.job.id,
+        (job) => {
+          if (mountedRef.current) setDetectJob(job);
+        },
+        { intervalMs: 450 },
+      );
+      if (final.status === "completed") {
+        const fresh = await refreshProject();
+        const result = final.result as DetectionResult | null;
+        const count = result?.clips?.length ?? fresh?.clips.length ?? 0;
+        if (fresh) {
+          setSelectedClipId(null);
+          setCurrentTime(0);
+        }
+        push("success", count ? `Detected ${count} clip${count === 1 ? "" : "s"}.` : "No highlight clips found — try raising sensitivity.");
+      } else {
+        push("error", final.error || "Highlight detection failed.");
+      }
+    } catch (err) {
+      push("error", errorMessage(err));
+    } finally {
+      detectingRef.current = false;
+      if (mountedRef.current) setDetectJob(null);
+    }
+  }, [project, detectionParams, refreshProject, push]);
+
+  const handleTranscribe = useCallback(
+    async (clipIds?: string[] | null) => {
+      if (!project || transcribingRef.current) return;
+      if (project.status !== "ready") return;
+      transcribingRef.current = true;
+      setPlaying(false);
+      setTranscribeJob({
+        id: "pending",
+        type: "transcribe_clips",
+        project_id: project.id,
+        status: "queued",
+        progress: 0,
+        message: "Starting transcription…",
+        result: null,
+        error: null,
+        created_at: Date.now() / 1000,
+        started_at: null,
+        finished_at: null,
+      });
+      try {
+        const accepted = await startTranscription(project.id, {
+          clip_ids: clipIds ?? null,
+          model_size: transcribeOptions.model_size,
+          language: transcribeOptions.language,
+          use_vad: transcribeOptions.use_vad,
+        });
+        if (mountedRef.current) setTranscribeJob(accepted.job);
+        const final = await waitForJob(
+          accepted.job.id,
+          (job) => {
+            if (mountedRef.current) setTranscribeJob(job);
+          },
+          { intervalMs: 550 },
+        );
+        if (final.status === "completed") {
+          await refreshProject();
+          push("success", "Captions are ready — review them in the Captions tab.");
+        } else {
+          push("error", final.error || "Transcription failed.");
+        }
+      } catch (err) {
+        push("error", errorMessage(err));
+      } finally {
+        transcribingRef.current = false;
+        if (mountedRef.current) setTranscribeJob(null);
+      }
+    },
+    [project, transcribeOptions, refreshProject, push],
+  );
+
+  // ------------------------------------------------------------------ callbacks: captions
+  const handleSaveCaptions = useCallback(
+    async (segments: CaptionSegment[]): Promise<boolean> => {
+      if (!project || !selectedClipId) return false;
+      try {
+        const res = await updateClipCaptions(project.id, selectedClipId, {
+          segments,
+          language: selectedCaption?.language,
+        });
+        if (!mountedRef.current) return true;
+        setProject((prev) =>
+          prev
+            ? {
+                ...prev,
+                captions: { ...(prev.captions || {}), [selectedClipId]: res.caption },
+              }
+            : prev,
+        );
+        push("success", "Captions saved.");
+        return true;
+      } catch (err) {
+        push("error", errorMessage(err));
+        return false;
+      }
+    },
+    [project, selectedClipId, selectedCaption?.language, push],
+  );
+
+  const handleDeleteCaptions = useCallback(async (): Promise<boolean> => {
+    if (!project || !selectedClipId) return false;
+    try {
+      await deleteClipCaptions(project.id, selectedClipId);
+      if (!mountedRef.current) return true;
+      const clipId = selectedClipId;
+      setProject((prev) => {
+        if (!prev) return prev;
+        const nextCaptions = { ...(prev.captions || {}) };
+        delete nextCaptions[clipId];
+        return { ...prev, captions: nextCaptions };
+      });
+      push("success", "Captions deleted.");
+      return true;
+    } catch (err) {
+      push("error", errorMessage(err));
+      return false;
+    }
+  }, [project, selectedClipId, push]);
+
+  // ------------------------------------------------------------------ callbacks: exports
+  const handleOpenExportModal = useCallback(() => {
+    setExportModalOpen(true);
+    void fetchExports();
+  }, [fetchExports]);
+
+  const handleStartExport = useCallback(async () => {
+    if (!project || exportRunningRef.current) return;
+    if (project.status !== "ready") return;
+    const includedIds = project.clips.filter((clip) => clip.selected).map((clip) => clip.id);
+    if (!includedIds.length) {
+      setExportError("No clips are marked as included.");
+      return;
+    }
+    exportRunningRef.current = true;
+    setExportRunning(true);
+    setExportError(null);
+    setExportResult(null);
+    setExportJob(null);
+    setPlaying(false);
+    try {
+      const accepted = await startExport(
+        project.id,
+        exportSettings,
+        captionStyle,
+        includedIds,
+        exportSettings.captions_enabled,
+      );
+      if (mountedRef.current) setExportJob(accepted.job);
+      const final = await waitForJob(
+        accepted.job.id,
+        (job) => {
+          if (mountedRef.current) setExportJob(job);
+        },
+        { intervalMs: 600 },
+      );
+      if (!mountedRef.current) return;
+      if (final.status === "completed") {
+        const result = final.result as ExportJobResult;
+        const rendered = result.exports ?? [];
+        setExportResult({ ...result, exports: rendered, warnings: result.warnings ?? [] });
+        setExportsList(rendered);
+        if (result.output_dir) setOutputDir(result.output_dir);
+        const count = rendered.length;
+        push(
+          result.warnings?.length ? "warning" : "success",
+          `Export finished — ${count} file${count === 1 ? "" : "s"} rendered.`,
+        );
+        if (result.gpu_fallback) {
+          push("info", "GPU encoding was unavailable mid-render, so the export fell back to CPU (libx264).");
+        }
+        void refreshProject();
+        void fetchExports();
+      } else {
+        const message = final.error || "Export failed.";
+        setExportError(message);
+        push("error", message);
+      }
+    } catch (err) {
+      const message = errorMessage(err);
+      if (mountedRef.current) {
+        setExportError(message);
+        push("error", message);
+      }
+    } finally {
+      exportRunningRef.current = false;
+      if (mountedRef.current) {
+        setExportRunning(false);
+        setExportJob(null);
+      }
+    }
+  }, [project, exportSettings, captionStyle, refreshProject, fetchExports, push]);
+
+  const handleDeleteExport = useCallback(
+    async (filename: string): Promise<boolean> => {
+      if (!project) return false;
+      try {
+        const res = await deleteExport(project.id, filename);
+        if (mountedRef.current) {
+          setExportsList(res.exports || []);
+          setProject((prev) =>
+            prev ? { ...prev, exports: res.exports || [] } : prev,
+          );
+        }
+        push("success", "Export file deleted.");
+        return true;
+      } catch (err) {
+        push("error", errorMessage(err));
+        return false;
+      }
+    },
+    [project, push],
+  );
+
+  const handleOpenExportFolder = useCallback(async () => {
+    if (!project) return;
+    try {
+      const res = await openExportFolder(project.id);
+      if (!res.opened) {
+        push("warning", res.message || `Open this folder manually: ${res.path}`);
+      }
+    } catch (err) {
+      push("error", errorMessage(err));
+    }
+  }, [project, push]);
+
+  // ------------------------------------------------------------------ render: loading / errors
+  if (loading) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-ink-950">
+        <div className="flex flex-col items-center gap-3 text-slate-400">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-accent to-accent-pink shadow-glow">
+            <Scissors className="h-5 w-5 text-white" />
+          </div>
+          <div className="flex items-center gap-2 text-sm">
+            <Spinner className="h-4 w-4 text-accent-soft" />
+            Loading project…
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !project) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-ink-950 px-4">
+        <div className="panel w-full max-w-md p-6 text-center">
+          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-rose-500/15 text-rose-300">
+            <AlertTriangle className="h-5 w-5" />
+          </div>
+          <h1 className="text-base font-semibold text-white">Could not open this project</h1>
+          <p className="mt-1.5 break-words text-xs leading-relaxed text-slate-400">
+            {loadError || "Project not found."}
+          </p>
+          <div className="mt-5 flex items-center justify-center gap-2">
+            <Link href="/" className="btn-secondary">
+              <ArrowLeft className="h-4 w-4" />
+              Back to projects
+            </Link>
+            <button type="button" className="btn-primary" onClick={() => window.location.reload()}>
+              Retry
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (project.status === "error") {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-ink-950 px-4">
+        <div className="panel w-full max-w-md p-6 text-center">
+          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-rose-500/15 text-rose-300">
+            <AlertTriangle className="h-5 w-5" />
+          </div>
+          <h1 className="text-base font-semibold text-white">This project failed to prepare</h1>
+          <p className="mt-1.5 break-words text-xs leading-relaxed text-slate-400">
+            {project.error || "The source video could not be downloaded or analyzed."}
+          </p>
+          <div className="mt-5 flex items-center justify-center gap-2">
+            <Link href="/" className="btn-primary">
+              <ArrowLeft className="h-4 w-4" />
+              Back to projects
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (project.status !== "ready") {
+    const downloading = project.status === "downloading";
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-ink-950 px-4">
+        <div className="panel w-full max-w-md p-6 text-center">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-accent/15 text-accent-soft">
+            <Spinner className="h-5 w-5" />
+          </div>
+          <h1 className="truncate text-base font-semibold text-white">{project.title || "Preparing project"}</h1>
+          <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+            {downloading
+              ? "Downloading the video and extracting audio…"
+              : "Probing the video, building the waveform and analyzing highlights…"}
+          </p>
+          <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
+            This page updates automatically as soon as the project is ready. You can also head back —
+            the project will show up in Recent projects.
+          </p>
+          <div className="mt-5 flex items-center justify-center">
+            <Link href="/" className="btn-secondary">
+              <ArrowLeft className="h-4 w-4" />
+              Back to projects
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ------------------------------------------------------------------ render: editor
+  const sourceMeta = SOURCE_META[project.source_type] ?? SOURCE_META.upload;
+  const previewCaption = selectedCaption?.segments ?? null;
+  const detectProgress = detectJob?.progress ?? 0;
+  const detectMessage = detectJob?.message ?? "";
+  const transcribeProgress = transcribeJob?.progress ?? 0;
+  const transcribeMessage = transcribeJob?.message ?? "";
+  const exportProgress = exportJob?.progress ?? 0;
+  const exportMessage = exportJob?.message ?? "";
+  const heatmapAvailable = (project.heatmap?.length ?? 0) > 0;
+  const sourceMissing = project.has_source_video === false;
+
+  const setAspect = (aspect: ExportSettings["aspect"]) => handleExportSettingsChange({ aspect });
+  const setVerticalFill = (vertical_fill: ExportSettings["vertical_fill"]) =>
+    handleExportSettingsChange({ vertical_fill });
+
+  return (
+    <div className="flex h-screen min-h-0 flex-col overflow-hidden bg-ink-950 text-slate-100">
+      {/* top bar */}
+      <header className="relative z-20 flex shrink-0 flex-wrap items-center gap-2.5 border-b border-white/[0.06] bg-ink-900/80 px-3 py-2.5 backdrop-blur sm:px-4">
+        <Link
+          href="/"
+          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
+          title="Back to project library"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          <span className="hidden sm:inline">Projects</span>
+        </Link>
+        <div className="h-5 w-px bg-white/10" />
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-accent to-accent-pink shadow-glow">
+            <Scissors className="h-3.5 w-3.5 text-white" />
+          </div>
+          <div className="min-w-0">
+            <h1
+              className="max-w-[38vw] truncate text-sm font-semibold leading-tight text-white sm:max-w-[34vw] lg:max-w-[30vw]"
+              title={project.title}
+            >
+              {project.title || "Untitled project"}
+            </h1>
+            <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-500">
+              <span className="hidden items-center gap-1 sm:inline-flex">
+                {sourceMeta.icon}
+                {sourceMeta.label}
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono">
+                <Film className="h-2.5 w-2.5" />
+                {formatClock(project.duration || 0)}
+              </span>
+              <span className="hidden font-mono md:inline">
+                {project.width}×{project.height}
+              </span>
+              <span className="font-mono">{Math.round(project.fps || 0)} fps</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <SystemBar compact onError={(message) => push("error", message)} />
+          <button
+            type="button"
+            onClick={handleOpenExportModal}
+            className={cn("btn-primary px-3.5 py-2 text-xs", exportRunning && "opacity-90")}
+            title="Open export options"
+          >
+            {exportRunning ? <Spinner className="h-3.5 w-3.5" /> : <Rocket className="h-3.5 w-3.5" />}
+            <span>{exportRunning ? "Exporting…" : "Export"}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* workspace */}
+      <div className="min-h-0 flex-1 overflow-y-auto lg:overflow-hidden">
+        <div className="flex min-h-full flex-col gap-3 p-3 lg:h-full lg:min-h-0 lg:flex-row lg:gap-3 lg:p-3.5">
+          {/* left: clips + detection */}
+          <aside className="flex max-h-[70vh] shrink-0 flex-col lg:h-auto lg:max-h-none lg:min-h-0 lg:w-[308px] xl:w-[326px]">
+            <ClipList
+              clips={clips}
+              selectedClipId={selectedClipId}
+              captions={captions}
+              detection={detectionParams}
+              onDetectionChange={handleDetectionChange}
+              onDetect={() => void handleDetect()}
+              detecting={detecting}
+              detectProgress={detectProgress}
+              detectMessage={detectMessage}
+              heatmapAvailable={heatmapAvailable}
+              onSelect={handleSelectClip}
+              onToggleSelected={(clipId) => void handleToggleClipSelected(clipId)}
+              onRename={(clipId, label) => void handleRenameClip(clipId, label)}
+              onTrim={handleTrimClip}
+              onDelete={(clipId) => void handleDeleteClip(clipId)}
+              onAddClip={() => void handleAddClip()}
+              canAddClip={canAddClip}
+              adding={adding}
+              busy={detecting || transcribing || exportRunning}
+              duration={project.duration || 0}
+            />
+          </aside>
+
+          {/* center: preview + timeline */}
+          <section className="flex min-h-[560px] min-w-0 flex-1 flex-col gap-3 lg:min-h-0">
+            {sourceMissing && (
+              <div className="flex shrink-0 items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.08] px-3 py-2 text-[11px] leading-snug text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                The source video file is missing on disk. Preview and export are unavailable until the
+                file is back in place.
+              </div>
+            )}
+            <Preview
+              projectId={project.id}
+              duration={project.duration || 0}
+              width={project.width || 0}
+              height={project.height || 0}
+              thumbnail={project.thumbnail ?? null}
+              selectedClip={selectedClip}
+              captionSegments={previewCaption}
+              captionStyle={captionStyle}
+              showCaptions={exportSettings.captions_enabled}
+              aspect={exportSettings.aspect}
+              verticalFill={exportSettings.vertical_fill}
+              onAspectChange={setAspect}
+              onVerticalFillChange={setVerticalFill}
+              currentTime={currentTime}
+              playing={playing}
+              onTimeChange={setCurrentTime}
+              onPlayingChange={setPlaying}
+              onSetClipStart={() => {
+                if (selectedClip) void handleTrimClip(selectedClip.id, currentTime, selectedClip.end);
+              }}
+              onSetClipEnd={() => {
+                if (selectedClip) void handleTrimClip(selectedClip.id, selectedClip.start, currentTime);
+              }}
+              peaks={peaks}
+              clips={clips}
+              onSeek={handleSeek}
+              onSelectClip={handleSelectClip}
+              onTrimClip={handleTrimClip}
+            />
+          </section>
+
+          {/* right: captions / style */}
+          <aside className="flex h-[660px] shrink-0 flex-col lg:h-auto lg:min-h-0 lg:w-[338px] xl:w-[362px]">
+            <div className="panel flex h-full min-h-0 flex-col overflow-hidden">
+              <div className="flex shrink-0 items-center gap-1 border-b border-white/5 px-2 pt-2">
+                {(
+                  [
+                    {
+                      id: "captions" as RightTab,
+                      label: "Captions",
+                      icon: <Captions className="h-3.5 w-3.5" />,
+                    },
+                    {
+                      id: "style" as RightTab,
+                      label: "Style",
+                      icon: <Palette className="h-3.5 w-3.5" />,
+                    },
+                  ]
+                ).map((tab) => {
+                  const active = rightTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setRightTab(tab.id)}
+                      className={cn(
+                        "relative inline-flex items-center gap-1.5 rounded-t-lg px-3 py-2.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60",
+                        active ? "text-white" : "text-slate-400 hover:text-slate-200",
+                      )}
+                    >
+                      {tab.icon}
+                      {tab.label}
+                      {tab.id === "captions" && selectedCaption && (
+                        <span
+                          className={cn(
+                            "h-1.5 w-1.5 rounded-full",
+                            active ? "bg-accent-soft" : "bg-emerald-400/80",
+                          )}
+                          title="Selected clip has captions"
+                        />
+                      )}
+                      {active && (
+                        <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-accent" />
+                      )}
+                    </button>
+                  );
+                })}
+                <span className="ml-auto pr-2 text-[10px] text-slate-500">
+                  {selectedClip ? selectedClip.label : "No clip"}
+                </span>
+              </div>
+
+              <div className="min-h-0 flex-1">
+                {rightTab === "captions" ? (
+                  <CaptionsPanel
+                    clip={selectedClip}
+                    caption={selectedCaption}
+                    transcribeOptions={transcribeOptions}
+                    onTranscribeOptionsChange={handleTranscribeOptionsChange}
+                    onTranscribe={(clipIds) => void handleTranscribe(clipIds)}
+                    transcribing={transcribing}
+                    transcribeProgress={transcribeProgress}
+                    transcribeMessage={transcribeMessage}
+                    onSave={handleSaveCaptions}
+                    onDelete={handleDeleteCaptions}
+                    selectedClipCount={selectedClipCount}
+                    busy={detecting || exportRunning}
+                  />
+                ) : (
+                  <StylePanel
+                    style={captionStyle}
+                    onChange={handleStyleChange}
+                    onReset={handleResetStyle}
+                    fonts={fonts}
+                    fontsLoading={fontsLoading}
+                    onRefreshFonts={() => void fetchFonts()}
+                  />
+                )}
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+
+      <ExportModal
+        open={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+        projectId={project.id}
+        width={project.width || 0}
+        height={project.height || 0}
+        fps={project.fps || 0}
+        clips={clips}
+        captions={captions}
+        style={captionStyle}
+        settings={exportSettings}
+        onSettingsChange={handleExportSettingsChange}
+        exporting={exportRunning}
+        exportProgress={exportProgress}
+        exportMessage={exportMessage}
+        exportError={exportError}
+        exportResult={exportResult}
+        exports={exportsList}
+        outputDir={outputDir}
+        exportsLoading={exportsLoading}
+        onStart={() => void handleStartExport()}
+        onDeleteExport={handleDeleteExport}
+        onOpenFolder={() => void handleOpenExportFolder()}
+        onRefreshExports={() => void fetchExports()}
+      />
+
+      {/* Keep editor toasts within the right-hand panel so they never cover the timeline controls. */}
+      <ToastStack toasts={toasts} onDismiss={dismiss} widthClass="w-[min(92vw,326px)]" />
+    </div>
+  );
+}
