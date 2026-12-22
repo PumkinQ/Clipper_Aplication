@@ -28,7 +28,11 @@ from services.projects import (
     video_path_for,
 )
 
-WhisperModelSize = Literal["tiny", "base", "small", "medium", "large-v3", "turbo"]
+WhisperModelSize = Literal["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo", "turbo"]
+
+# Speech cleanup applied before Whisper: remove rumble/hiss and even out loudness
+# so Indonesian speech (and quiet recordings) transcribe more reliably.
+SPEECH_AUDIO_FILTER = "highpass=f=80,lowpass=f=8000,loudnorm"
 
 _model_lock = threading.Lock()
 _model_cache: dict[tuple[str, str, str], Any] = {}
@@ -37,8 +41,9 @@ _model_cache: dict[tuple[str, str, str], Any] = {}
 class TranscribeRequest(BaseModel):
     clip_ids: list[str] | None = None
     model_size: WhisperModelSize | None = None
-    language: str = Field(default="auto", max_length=16)
+    language: str = Field(default="id", max_length=16)
     use_vad: bool = True
+    initial_prompt: str | None = Field(default=None, max_length=1000)
 
 
 # --------------------------------------------------------------------- model mgmt
@@ -182,6 +187,7 @@ def transcribe_media(
     model_size: str = "base",
     language: str | None = None,
     use_vad: bool = True,
+    initial_prompt: str | None = None,
     device: str | None = None,
     compute_type: str | None = None,
     on_progress: Callable[[float], None] | None = None,
@@ -204,8 +210,16 @@ def transcribe_media(
     wav_path = tmp_dir / "clip.wav"
     try:
         if on_status:
-            on_status("Extracting clip audio…")
-        extract_analysis_audio(media_path, wav_path, start=start, clip_duration=duration)
+            on_status("Cleaning and extracting clip audio…")
+        extract_analysis_audio(
+            media_path,
+            wav_path,
+            start=start,
+            clip_duration=duration,
+            audio_filters=SPEECH_AUDIO_FILTER,
+        )
+
+        prompt = (initial_prompt or "").strip() or None
 
         def _run(vad: bool):
             lang = None if (not language or language == "auto") else language
@@ -214,8 +228,12 @@ def transcribe_media(
                 language=lang,
                 word_timestamps=True,
                 vad_filter=vad,
+                vad_parameters=(
+                    {"min_silence_duration_ms": 300, "speech_pad_ms": 200} if vad else None
+                ),
                 beam_size=5,
                 condition_on_previous_text=True,
+                initial_prompt=prompt,
             )
             out: list[dict[str, Any]] = []
             for seg in segments_iter:
@@ -314,7 +332,8 @@ def transcribe_project_clips(project_id: str, request: TranscribeRequest, job: J
 
     config = load_config()
     model_size = request.model_size or config.whisper_model or "base"
-    language = (request.language or "auto").strip() or "auto"
+    language = (request.language or "id").strip() or "id"
+    initial_prompt = (request.initial_prompt or "").strip() or None
     runtime = resolve_whisper_runtime()
     job.update(progress=1, message=f"Preparing Whisper '{model_size}' on {runtime['device'].upper()}…")
 
@@ -366,6 +385,7 @@ def transcribe_project_clips(project_id: str, request: TranscribeRequest, job: J
             model_size=model_size,
             language=language,
             use_vad=request.use_vad,
+            initial_prompt=initial_prompt,
             device=runtime["device"],
             compute_type=runtime["compute_type"],
             on_progress=_progress,
@@ -385,6 +405,7 @@ def transcribe_project_clips(project_id: str, request: TranscribeRequest, job: J
             "compute_type": used_compute,
             "clip_start": start,
             "clip_end": end,
+            "initial_prompt": initial_prompt,
             "created_at": now_iso(),
             "updated_at": now_iso(),
             "edited": False,
@@ -498,6 +519,7 @@ def normalize_edited_segments(segments: list[dict[str, Any]], existing: list[dic
 
 
 __all__ = [
+    "SPEECH_AUDIO_FILTER",
     "TranscribeRequest",
     "rebuild_words",
     "normalize_edited_segments",

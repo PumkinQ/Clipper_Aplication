@@ -401,6 +401,25 @@ export function CaptionsPanel({
           label="Voice activity detection"
           hint="Skips silence so timestamps stay tight on clips with pauses."
         />
+        <label className="block">
+          <span className="label mb-1 block text-[10px]">Context / Vocabulary Prompt</span>
+          <textarea
+            value={transcribeOptions.initial_prompt || ""}
+            onChange={(event) => onTranscribeOptionsChange({ initial_prompt: event.target.value })}
+            disabled={transcribing}
+            rows={2}
+            maxLength={1000}
+            spellCheck={false}
+            placeholder="Optional: names, jargon, regional terms or topic — e.g. nama orang, istilah teknis, lokasi."
+            className="input min-h-[52px] resize-y px-2 py-1.5 text-xs leading-snug"
+            aria-label="Context or vocabulary prompt"
+          />
+          <span className="mt-1 block text-[10px] leading-snug text-slate-500">
+            Biases Indonesian transcription toward your names and vocabulary (Whisper{" "}
+            <span className="font-mono text-slate-400">initial_prompt</span>). Audio is cleaned to 16 kHz mono with
+            high-pass/low-pass + loudnorm before Whisper runs.
+          </span>
+        </label>
         <button
           type="button"
           onClick={() => onTranscribe(null)}

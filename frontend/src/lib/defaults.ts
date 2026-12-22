@@ -11,13 +11,19 @@ export const DEFAULT_CAPTION_STYLE: CaptionStyle = {
   primary_color: "#FFFFFF",
   highlight_color: "#FFD400",
   outline_color: "#000000",
+  background_color: "#000000",
+  background_box: false,
   outline: 4,
   shadow: 2,
   position: "bottom",
   bold: true,
+  italic: false,
   uppercase: true,
   words_per_caption: 4,
   margin_pct: 12,
+  margin_l: 54,
+  margin_r: 54,
+  margin_v: 130,
 };
 
 export const DEFAULT_DETECTION_PARAMS: DetectionParams = {
@@ -39,9 +45,21 @@ export const DEFAULT_EXPORT_SETTINGS: ExportSettings = {
   transition_duration: 0.8,
   aspect: "original",
   vertical_fill: "crop",
+  vertical_scale: 100,
+  vertical_offset_y: 0,
+  blur_sigma: 36,
+  darken: true,
   fade_in: true,
   fade_out: true,
   fade_duration: 0.5,
+  music_enabled: false,
+  original_volume: 100,
+  music_volume: 25,
+  music_start: 0,
+  music_fade_out: true,
+  music_fade_duration: 1.5,
+  beat_sync: false,
+  beat_sync_tolerance: 2,
 };
 
 export const TRANSITIONS: Array<{ value: TransitionName; label: string; description: string }> = [
@@ -57,14 +75,15 @@ export const TRANSITIONS: Array<{ value: TransitionName; label: string; descript
 
 export const WHISPER_MODELS = [
   { value: "tiny", label: "Tiny — fastest" },
-  { value: "base", label: "Base — balanced" },
-  { value: "small", label: "Small — better accuracy" },
+  { value: "base", label: "Base — fast" },
+  { value: "small", label: "Small — good Indonesian accuracy" },
   { value: "medium", label: "Medium — high accuracy, slower" },
+  { value: "large-v3-turbo", label: "Large v3 Turbo — best accuracy" },
 ];
 
 export const WHISPER_LANGUAGES = [
+  { value: "id", label: "Indonesian (id) — default" },
   { value: "auto", label: "Auto detect" },
-  { value: "id", label: "Indonesian (id)" },
   { value: "en", label: "English (en)" },
 ];
 
@@ -72,12 +91,14 @@ export interface TranscribeOptions {
   model_size: string;
   language: string;
   use_vad: boolean;
+  initial_prompt: string;
 }
 
 export const DEFAULT_TRANSCRIBE_OPTIONS: TranscribeOptions = {
-  model_size: "base",
-  language: "auto",
+  model_size: "small",
+  language: "id",
   use_vad: true,
+  initial_prompt: "",
 };
 
 export const STYLE_STORAGE_KEY = "clipper.captionStyle.v1";

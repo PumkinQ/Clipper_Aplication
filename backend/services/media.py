@@ -623,8 +623,13 @@ def extract_analysis_audio(
     duration: float | None = None,
     start: float | None = None,
     clip_duration: float | None = None,
+    audio_filters: str | None = None,
 ) -> Path:
-    """Decode any media file (or a time slice of it) to mono 16-bit PCM WAV for analysis."""
+    """Decode any media file (or a time slice of it) to mono 16-bit PCM WAV for analysis.
+
+    ``audio_filters`` is an optional FFmpeg audio filter graph (for example
+    ``highpass=f=80,lowpass=f=8000,loudnorm``) applied while decoding speech.
+    """
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     tmp = destination.with_suffix(".tmp.wav")
@@ -634,6 +639,8 @@ def extract_analysis_audio(
     args += ["-i", str(source)]
     if clip_duration is not None and clip_duration > 0:
         args += ["-t", f"{float(clip_duration):.3f}"]
+    if audio_filters:
+        args += ["-af", audio_filters]
     args += [
         "-vn",
         "-ac",

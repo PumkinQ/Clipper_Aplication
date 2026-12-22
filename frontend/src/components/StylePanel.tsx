@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { FolderOpen, RefreshCw, RotateCcw, Type } from "lucide-react";
-import { CaptionLine } from "./CaptionOverlay";
+import { useElementSize } from "@/hooks/useElementSize";
+import { CaptionLine, captionPositionStyle } from "./CaptionOverlay";
 import { ColorField, SegmentedControl, Slider, Spinner, Toggle } from "./ui";
 import { DEFAULT_CAPTION_STYLE } from "@/lib/defaults";
 import { cn } from "@/lib/format";
@@ -27,6 +28,7 @@ function StyleSample({ style }: { style: CaptionStyle }) {
     const count = Math.max(1, Math.min(8, Math.round(style.words_per_caption || 4)));
     return SAMPLE_WORDS.slice(0, count);
   }, [style.words_per_caption]);
+  const [sampleRef, sampleSize] = useElementSize<HTMLDivElement>();
   const [active, setActive] = useState(0);
 
   useEffect(() => {
@@ -37,26 +39,25 @@ function StyleSample({ style }: { style: CaptionStyle }) {
     return () => window.clearInterval(timer);
   }, [words.length, style.words_per_caption]);
 
-  let positionStyle: React.CSSProperties;
-  if (style.position === "middle") {
-    positionStyle = { top: "50%", transform: "translateY(-50%)" };
-  } else if (style.position === "top") {
-    positionStyle = { top: `${style.margin_pct}%` };
-  } else {
-    positionStyle = { bottom: `${style.margin_pct}%` };
-  }
+  const stageWidth = sampleSize.width || 330;
+  const stageHeight = sampleSize.height || 132;
+  const scale = stageHeight / 600;
+  const positionStyle = captionPositionStyle(style, scale, stageWidth, stageHeight);
 
   return (
-    <div className="relative h-[132px] overflow-hidden rounded-xl border border-white/10 bg-[radial-gradient(ellipse_at_30%_20%,#3b2a63_0%,#1a1c2b_45%,#0a0b11_100%)]">
+    <div
+      ref={sampleRef}
+      className="relative h-[132px] overflow-hidden rounded-xl border border-white/10 bg-[radial-gradient(ellipse_at_30%_20%,#3b2a63_0%,#1a1c2b_45%,#0a0b11_100%)]"
+    >
       <div className="absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/50 to-transparent" />
-      <div className="absolute left-2 top-2 rounded bg-black/50 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-slate-400 backdrop-blur">
+      <div className="absolute left-2 top-2 z-10 rounded bg-black/50 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-slate-400 backdrop-blur">
         Sample
       </div>
       <div
-        className="absolute inset-x-0 flex justify-center px-[5%]"
+        className="absolute flex justify-center"
         style={positionStyle}
       >
-        <CaptionLine words={words} activeIndex={active} style={style} scale={132 / 600} />
+        <CaptionLine words={words} activeIndex={active} style={style} scale={scale} />
       </div>
     </div>
   );
@@ -198,16 +199,21 @@ export function StylePanel({
             hint="Pixels relative to the output resolution (1080p / 1920px vertical)."
             onChange={(value) => onChange({ font_size: Math.round(value) })}
           />
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             <Toggle
               checked={style.bold}
               onChange={(value) => onChange({ bold: value })}
               label="Bold"
             />
             <Toggle
+              checked={style.italic}
+              onChange={(value) => onChange({ italic: value })}
+              label="Italic"
+            />
+            <Toggle
               checked={style.uppercase}
               onChange={(value) => onChange({ uppercase: value })}
-              label="UPPERCASE"
+              label="UPPER"
             />
           </div>
         </section>
@@ -233,7 +239,18 @@ export function StylePanel({
               value={style.outline_color}
               onChange={(value) => onChange({ outline_color: value })}
             />
+            <ColorField
+              label="Background"
+              value={style.background_color}
+              onChange={(value) => onChange({ background_color: value })}
+            />
           </div>
+          <Toggle
+            checked={style.background_box}
+            onChange={(value) => onChange({ background_box: value })}
+            label="Background box"
+            hint="Opaque box behind the text (ASS BorderStyle=3) using the background colour instead of an outline."
+          />
           <Slider
             label="Outline thickness"
             min={0}
@@ -241,6 +258,7 @@ export function StylePanel({
             step={0.5}
             value={style.outline}
             display={`${style.outline}px`}
+            disabled={style.background_box}
             onChange={(value) => onChange({ outline: value })}
           />
           <Slider
@@ -272,29 +290,49 @@ export function StylePanel({
               ]}
             />
           </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Slider
+              label="Margin L"
+              min={0}
+              max={500}
+              step={1}
+              value={style.margin_l ?? 54}
+              display={`${style.margin_l ?? 54}px`}
+              onChange={(value) => onChange({ margin_l: Math.round(value) })}
+            />
+            <Slider
+              label="Margin R"
+              min={0}
+              max={500}
+              step={1}
+              value={style.margin_r ?? 54}
+              display={`${style.margin_r ?? 54}px`}
+              onChange={(value) => onChange({ margin_r: Math.round(value) })}
+            />
+          </div>
           <Slider
-            label="Edge margin"
+            label="Margin V"
             min={0}
-            max={45}
+            max={1000}
             step={1}
-            value={style.position === "middle" ? 0 : style.margin_pct}
-            display={style.position === "middle" ? "—" : `${style.margin_pct}%`}
+            value={style.margin_v ?? 130}
+            display={`${style.margin_v ?? 130}px`}
             disabled={style.position === "middle"}
             hint={
               style.position === "middle"
-                ? "Margins do not apply to vertically centered captions."
-                : "Distance from the bottom (or top) edge of the frame."
+                ? "Vertical margin does not apply to vertically centered captions."
+                : "Distance from the bottom (or top) edge in output pixels (1080p / 1080×1920)."
             }
-            onChange={(value) => onChange({ margin_pct: value })}
+            onChange={(value) => onChange({ margin_v: Math.round(value) })}
           />
           <Slider
             label="Words per caption"
-            min={1}
-            max={8}
+            min={2}
+            max={5}
             step={1}
-            value={style.words_per_caption}
-            display={`${style.words_per_caption}`}
-            hint="Long words may wrap to a second line; chunks also break on a character limit."
+            value={Math.min(5, Math.max(2, style.words_per_caption))}
+            display={`${Math.min(5, Math.max(2, style.words_per_caption))}`}
+            hint="Maximum words per caption line (2–5); long words may wrap to a second line."
             onChange={(value) => onChange({ words_per_caption: Math.round(value) })}
           />
         </section>

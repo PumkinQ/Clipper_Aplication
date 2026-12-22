@@ -1,7 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   Captions,
   CheckCircle2,
@@ -9,17 +10,22 @@ import {
   Film,
   FolderOpen,
   Layers,
+  Link2,
+  Music,
   RefreshCw,
   Rocket,
   Sparkles,
   Smartphone,
   Monitor,
   Trash2,
+  Upload,
 } from "lucide-react";
+import { analyzeProjectMusic, getBeatPlan } from "@/lib/api";
 import { TRANSITIONS } from "@/lib/defaults";
-import { cn, formatBytes, formatClock, formatDuration } from "@/lib/format";
+import { cn, errorMessage, formatBytes, formatClock, formatDuration } from "@/lib/format";
 import type {
   AspectRatio,
+  BeatPlanResponse,
   CaptionDoc,
   CaptionStyle,
   Clip,
@@ -27,6 +33,7 @@ import type {
   ExportJobResult,
   ExportMode,
   ExportSettings,
+  ProjectMusicEntry,
   TransitionName,
   VerticalFill,
 } from "@/lib/types";
@@ -61,6 +68,11 @@ export interface ExportModalProps {
   fps: number;
   clips: Clip[];
   captions: Record<string, CaptionDoc>;
+  music?: ProjectMusicEntry | null;
+  onUploadMusic: (file: File) => Promise<ProjectMusicEntry | null>;
+  onPickLocalMusic: (path: string) => Promise<ProjectMusicEntry | null>;
+  onRemoveMusic: () => Promise<void>;
+  onMusicChanged: (music: ProjectMusicEntry | null) => void;
   style: CaptionStyle;
   settings: ExportSettings;
   onSettingsChange: (patch: Partial<ExportSettings>) => void;
@@ -89,6 +101,11 @@ export function ExportModal({
   fps,
   clips,
   captions,
+  music = null,
+  onUploadMusic,
+  onPickLocalMusic,
+  onRemoveMusic,
+  onMusicChanged,
   style,
   settings,
   onSettingsChange,
@@ -110,19 +127,46 @@ export function ExportModal({
   const [confirmEntry, setConfirmEntry] = useState<ExportEntry | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [subtitleBusy, setSubtitleBusy] = useState<string | null>(null);
+  const musicInputRef = useRef<HTMLInputElement | null>(null);
+  const [localMusicPath, setLocalMusicPath] = useState("");
+  const [musicBusy, setMusicBusy] = useState<"upload" | "local" | "remove" | null>(null);
+  const [beatBusy, setBeatBusy] = useState(false);
+  const [beatError, setBeatError] = useState<string | null>(null);
+  const [beatPlan, setBeatPlan] = useState<BeatPlanResponse | null>(null);
+  const [analyzingMusic, setAnalyzingMusic] = useState(false);
 
-  const included = useMemo(
-    () =>
-      clips
-        .filter((clip) => clip.selected)
-        .slice()
-        .sort((a, b) => a.start - b.start),
-    [clips],
-  );
+  // Analyze newly added background music once so its BPM shows up immediately.
+  const musicSignature = music
+    ? `${music.source ?? ""}:${music.file ?? music.path ?? music.filename ?? ""}`
+    : null;
+  useEffect(() => {
+    if (!open || !music || music.analysis?.bpm || music.exists === false) return;
+    let cancelled = false;
+    setAnalyzingMusic(true);
+    analyzeProjectMusic(projectId)
+      .then((res) => {
+        if (!cancelled && res.music) onMusicChanged(res.music);
+      })
+      .catch(() => {
+        // Non-fatal: "Detect beats & preview cuts" retries the analysis.
+      })
+      .finally(() => {
+        if (!cancelled) setAnalyzingMusic(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, projectId, musicSignature, music?.analysis?.bpm]);
+
+  // Preserve project/compilation order (reordered in the Clips panel), do not
+  // re-sort chronologically here.
+  const included = useMemo(() => clips.filter((clip) => clip.selected), [clips]);
   const includedWithCaptions = included.filter(
     (clip) => (captions[clip.id]?.segments.length ?? 0) > 0,
   );
   const totalDuration = included.reduce((sum, clip) => sum + Math.max(0, clip.end - clip.start), 0);
+  const beatTolerance = settings.beat_sync_tolerance ?? 2;
 
   const outW = settings.aspect === "vertical" ? 1080 : width >= 2 ? width - (width % 2) : 1920;
   const outH = settings.aspect === "vertical" ? 1920 : height >= 2 ? height - (height % 2) : 1080;
@@ -154,6 +198,81 @@ export function ExportModal({
     }
   };
 
+  const handleMusicUpload = async (file: File | undefined) => {
+    if (!file || musicBusy) return;
+    setMusicBusy("upload");
+    try {
+      const entry = await onUploadMusic(file);
+      if (entry) {
+        setBeatPlan(null);
+        setBeatError(null);
+      }
+    } finally {
+      setMusicBusy(null);
+      if (musicInputRef.current) musicInputRef.current.value = "";
+    }
+  };
+
+  const handleLocalMusic = async () => {
+    const path = localMusicPath.trim();
+    if (!path || musicBusy) return;
+    setMusicBusy("local");
+    try {
+      const entry = await onPickLocalMusic(path);
+      if (entry) {
+        setBeatPlan(null);
+        setBeatError(null);
+      }
+    } finally {
+      setMusicBusy(null);
+    }
+  };
+
+  const handleRemoveMusic = async () => {
+    if (musicBusy) return;
+    setMusicBusy("remove");
+    try {
+      await onRemoveMusic();
+      setBeatPlan(null);
+      setBeatError(null);
+    } finally {
+      setMusicBusy(null);
+    }
+  };
+
+  const handlePreviewBeatPlan = async () => {
+    if (beatBusy) return;
+    if (!included.length) {
+      setBeatError("Mark at least one clip as included first.");
+      return;
+    }
+    setBeatBusy(true);
+    setBeatError(null);
+    try {
+      const res = await getBeatPlan(projectId, {
+        clip_ids: included.map((clip) => clip.id),
+        transition: settings.transition,
+        transition_duration: settings.transition_duration,
+        tolerance: beatTolerance,
+        music_start: settings.music_start,
+      });
+      setBeatPlan(res);
+      if (res.music) onMusicChanged(res.music);
+    } catch (err) {
+      setBeatError(errorMessage(err));
+    } finally {
+      setBeatBusy(false);
+    }
+  };
+
+  const detectedBpm = beatPlan?.analysis.bpm ?? music?.analysis?.bpm ?? null;
+  const modalTitle = merged ? "Compile Selected Clips" : "Export clips";
+  const modalSubtitle = `${included.length === 1 ? "1 clip" : `${included.length} clips`} · ${formatDuration(
+    totalDuration,
+  )} total source time · ${outW}×${outH} @ ${outFps} fps${
+    merged ? ` · ${settings.transition} transitions` : ""
+  }`;
+
   return (
     <>
       <Modal
@@ -161,11 +280,9 @@ export function ExportModal({
         onClose={() => {
           if (!exporting) onClose();
         }}
-        title="Export clips"
-        subtitle={`${included.length === 1 ? "1 clip" : `${included.length} clips`} · ${formatDuration(
-          totalDuration,
-        )} total source time · ${outW}×${outH} @ ${outFps} fps`}
-        maxWidth="max-w-4xl"
+        title={modalTitle}
+        subtitle={modalSubtitle}
+        maxWidth="max-w-5xl"
         footer={
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 text-[11px] text-slate-500">
@@ -202,9 +319,11 @@ export function ExportModal({
                 {exporting
                   ? exportPhase === "download"
                     ? "Downloading clips…"
-                    : "Rendering…"
+                    : merged
+                      ? "Compiling…"
+                      : "Rendering…"
                   : merged
-                    ? `Export merged clip${included.length === 1 ? "" : "s"}`
+                    ? `Compile Selected Clips (${included.length})`
                     : `Export ${included.length || ""} clip${included.length === 1 ? "" : "s"}`}
               </button>
             </div>
@@ -216,11 +335,14 @@ export function ExportModal({
           <div className="space-y-4">
             <section>
               <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="label">Included clips</span>
+                <span className="label">Included clips (compilation order)</span>
                 <span className="font-mono text-[10px] text-slate-500">
                   {included.length} of {clips.length}
                 </span>
               </div>
+              <p className="mb-2 text-[10px] leading-snug text-slate-500">
+                Reorder with the ↑/↓ buttons or drag-and-drop in the Clips panel; compiled clips follow this order.
+              </p>
               {included.length === 0 ? (
                 <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.07] px-3 py-4 text-center text-xs leading-relaxed text-amber-200">
                   No clips are marked as included. Close this dialog and tick{" "}
@@ -277,8 +399,8 @@ export function ExportModal({
                     },
                     {
                       value: "merged" as ExportMode,
-                      title: "Merged compilation",
-                      description: "One MP4 stitching every clip with transitions.",
+                      title: "Compile Selected Clips",
+                      description: "One MP4 stitching checked clips in order with transitions, music and beat-synced cuts.",
                       icon: <Layers className="h-4 w-4" />,
                     },
                   ]
@@ -344,10 +466,55 @@ export function ExportModal({
                   disabled={exporting}
                   onChange={(value) => onSettingsChange({ vertical_fill: value })}
                   options={[
-                    { value: "crop", label: "Center crop", title: "Fill 9:16 by cropping the sides" },
-                    { value: "blur", label: "Blurred background", title: "Keep full frame over a blurred fill" },
+                    { value: "crop", label: "Center Crop", title: "Fill 9:16 by cropping the sides" },
+                    {
+                      value: "blur",
+                      label: "Blurred Background (Recommended)",
+                      title: "Keep the full frame over an adjustable blurred 9:16 background",
+                    },
                   ]}
                 />
+              )}
+              {vertical && settings.vertical_fill === "blur" && (
+                <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-black/20 p-2.5">
+                  <Slider
+                    label="Foreground scale / zoom"
+                    min={50}
+                    max={150}
+                    step={1}
+                    value={settings.vertical_scale}
+                    display={`${settings.vertical_scale}%`}
+                    disabled={exporting}
+                    onChange={(value) => onSettingsChange({ vertical_scale: Math.round(value) })}
+                  />
+                  <Slider
+                    label="Foreground Y offset"
+                    min={-50}
+                    max={50}
+                    step={1}
+                    value={settings.vertical_offset_y}
+                    display={`${settings.vertical_offset_y > 0 ? "+" : ""}${settings.vertical_offset_y}%`}
+                    disabled={exporting}
+                    onChange={(value) => onSettingsChange({ vertical_offset_y: Math.round(value) })}
+                  />
+                  <Slider
+                    label="Background blur strength"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={settings.blur_sigma}
+                    display={`σ ${Math.round(settings.blur_sigma)}`}
+                    disabled={exporting}
+                    onChange={(value) => onSettingsChange({ blur_sigma: Math.round(value) })}
+                  />
+                  <Toggle
+                    checked={settings.darken}
+                    disabled={exporting}
+                    onChange={(value) => onSettingsChange({ darken: value })}
+                    label="Darken background"
+                    hint="Applies eq=brightness=-0.15 to the blurred background layer."
+                  />
+                </div>
               )}
               <p className="text-[10px] leading-relaxed text-slate-500">
                 Output: <span className="font-mono text-slate-400">{outW}×{outH}</span> at{" "}
@@ -545,6 +712,309 @@ export function ExportModal({
               </section>
             )}
 
+            {/* background music + beat sync */}
+            <section className="space-y-2.5 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+              <div className="flex items-center gap-2">
+                <Music className="h-3.5 w-3.5 text-accent-soft" />
+                <span className="text-xs font-semibold text-slate-200">Background music & beat sync</span>
+                {detectedBpm ? (
+                  <span className="ml-auto rounded-full border border-accent/30 bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent-soft">
+                    BPM {Math.round(detectedBpm * 10) / 10}
+                  </span>
+                ) : music && analyzingMusic ? (
+                  <span className="ml-auto text-[10px] text-slate-400">Detecting BPM…</span>
+                ) : null}
+              </div>
+
+              <input
+                ref={musicInputRef}
+                type="file"
+                accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4,audio/*"
+                className="hidden"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  if (file) void handleMusicUpload(file);
+                }}
+              />
+
+              {music ? (
+                <div className="flex items-center gap-2 rounded-lg border border-white/[0.07] bg-black/25 px-2.5 py-2">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent-soft">
+                    <Music className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[11px] font-medium text-slate-100" title={music.filename}>
+                      {music.filename}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap gap-x-2 text-[10px] text-slate-500">
+                      <span>{music.source === "upload" ? "Uploaded" : "Local file"}</span>
+                      {typeof music.size === "number" && music.size > 0 && (
+                        <span>{formatBytes(music.size)}</span>
+                      )}
+                      {music.analysis?.bpm ? <span>{music.analysis.bpm} BPM</span> : null}
+                      {music.exists === false && <span className="text-rose-300">file missing</span>}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveMusic()}
+                    disabled={!!musicBusy || exporting}
+                    className="rounded-md p-1.5 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                    title="Remove background music"
+                    aria-label="Remove background music"
+                  >
+                    {musicBusy === "remove" ? (
+                      <Spinner className="h-3.5 w-3.5" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-white/10 bg-black/20 px-2.5 py-2 text-[10px] leading-relaxed text-slate-500">
+                  No background music yet. Upload an .mp3 / .wav / .m4a file or point to a local file.
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => musicInputRef.current?.click()}
+                  disabled={!!musicBusy || exporting}
+                  className="btn-secondary px-2.5 py-1.5 text-[11px]"
+                >
+                  {musicBusy === "upload" ? (
+                    <Spinner className="h-3.5 w-3.5" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}
+                  Upload music
+                </button>
+                <span className="text-[10px] text-slate-500">.mp3 · .wav · .m4a</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={localMusicPath}
+                  onChange={(event) => setLocalMusicPath(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void handleLocalMusic();
+                    }
+                  }}
+                  disabled={!!musicBusy || exporting}
+                  spellCheck={false}
+                  placeholder="Local path: C:\Music\track.mp3"
+                  className="input min-w-0 flex-1 px-2 py-1.5 font-mono text-[11px]"
+                  aria-label="Local background music path"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleLocalMusic()}
+                  disabled={!localMusicPath.trim() || !!musicBusy || exporting}
+                  className="btn-secondary shrink-0 px-2.5 py-1.5 text-[11px]"
+                  title="Use this local audio file (mp3, wav, m4a)"
+                >
+                  {musicBusy === "local" ? <Spinner className="h-3.5 w-3.5" /> : <Link2 className="h-3.5 w-3.5" />}
+                  Use local
+                </button>
+              </div>
+
+              <div className="h-px bg-white/5" />
+
+              <Toggle
+                checked={settings.music_enabled}
+                disabled={exporting}
+                onChange={(value) => onSettingsChange({ music_enabled: value })}
+                label="Mix background music"
+                hint="Mixes the music under the clip audio with FFmpeg amix (original volume is preserved separately)."
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <Slider
+                  label="Original audio"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={settings.original_volume}
+                  display={`${Math.round(settings.original_volume)}%`}
+                  disabled={exporting}
+                  onChange={(value) => onSettingsChange({ original_volume: Math.round(value) })}
+                />
+                <Slider
+                  label="Music volume"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={settings.music_volume}
+                  display={`${Math.round(settings.music_volume)}%`}
+                  disabled={exporting}
+                  onChange={(value) => onSettingsChange({ music_volume: Math.round(value) })}
+                />
+              </div>
+              <Slider
+                label="Music start offset"
+                min={0}
+                max={300}
+                step={0.5}
+                value={settings.music_start}
+                display={`${settings.music_start.toFixed(1)}s`}
+                disabled={exporting}
+                onChange={(value) => onSettingsChange({ music_start: Math.round(value * 10) / 10 })}
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <Toggle
+                  checked={settings.music_fade_out}
+                  disabled={exporting}
+                  onChange={(value) => onSettingsChange({ music_fade_out: value })}
+                  label="Auto music fade-out"
+                />
+              </div>
+              <Slider
+                label="Music fade-out duration"
+                min={0.2}
+                max={6}
+                step={0.1}
+                value={settings.music_fade_duration}
+                display={`${settings.music_fade_duration.toFixed(1)}s`}
+                disabled={exporting || !settings.music_fade_out}
+                onChange={(value) =>
+                  onSettingsChange({ music_fade_duration: Math.round(value * 10) / 10 })
+                }
+              />
+
+              <div className="space-y-2 rounded-lg border border-white/[0.06] bg-black/20 p-2.5">
+                <Toggle
+                  checked={settings.beat_sync}
+                  disabled={exporting || !merged || !music}
+                  onChange={(value) =>
+                    onSettingsChange(
+                      value ? { beat_sync: true, music_enabled: true, mode: "merged" } : { beat_sync: false },
+                    )
+                  }
+                  label="Auto Beat-Sync Cuts to Music"
+                  hint={
+                    !merged
+                      ? "Available in Compile Selected Clips (merged compilation) mode."
+                      : !music
+                        ? "Add background music first."
+                        : "Detects BPM/beats and trims or extends each clip so cuts and transitions land on strong beats."
+                  }
+                />
+                {merged && music && (
+                  <>
+                    <Slider
+                      label="Beat-snap tolerance"
+                      min={0}
+                      max={3}
+                      step={0.1}
+                      value={beatTolerance}
+                      display={`±${beatTolerance.toFixed(1)}s`}
+                      disabled={exporting || !settings.beat_sync}
+                      hint="How far each clip may be trimmed or extended to hit the nearest beat (default ±2.0s)."
+                      onChange={(value) =>
+                        onSettingsChange({ beat_sync_tolerance: Math.round(value * 10) / 10 })
+                      }
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handlePreviewBeatPlan()}
+                        disabled={beatBusy || exporting}
+                        className="btn-secondary px-2.5 py-1.5 text-[11px]"
+                      >
+                        {beatBusy ? <Spinner className="h-3.5 w-3.5" /> : <Activity className="h-3.5 w-3.5" />}
+                        {beatBusy ? "Analyzing beats…" : "Detect beats & preview cuts"}
+                      </button>
+                      {detectedBpm ? (
+                        <span className="text-[10px] text-slate-400">
+                          Detected {Math.round(detectedBpm * 10) / 10} BPM
+                        </span>
+                      ) : null}
+                    </div>
+                  </>
+                )}
+                {beatError && (
+                  <p className="rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1.5 text-[10px] leading-snug text-rose-200">
+                    {beatError}
+                  </p>
+                )}
+                {beatPlan && (
+                  <div className="space-y-1.5 rounded-lg border border-accent/25 bg-accent/[0.06] px-2.5 py-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-slate-300">
+                      <span className="font-semibold text-white">
+                        {Math.round(beatPlan.analysis.bpm * 10) / 10} BPM
+                      </span>
+                      <span className="text-slate-500">{beatPlan.analysis.method}</span>
+                      {typeof beatPlan.plan.timeline_duration === "number" && (
+                        <span>timeline {formatDuration(beatPlan.plan.timeline_duration)}</span>
+                      )}
+                      {typeof beatPlan.plan.total_shift === "number" && (
+                        <span>
+                          total shift{" "}
+                          {beatPlan.plan.total_shift >= 0 ? "+" : ""}
+                          {beatPlan.plan.total_shift.toFixed(2)}s
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-medium text-slate-400">
+                        Beat-snapped cut timestamps
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {beatPlan.plan.cut_times.length > 0 ? (
+                          beatPlan.plan.cut_times.map((cut, index) => (
+                            <span
+                              key={`${cut}-${index}`}
+                              className="rounded bg-black/35 px-1.5 py-0.5 font-mono text-[10px] text-accent-soft"
+                            >
+                              {formatClock(cut, true)}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-[10px] text-slate-500">
+                            Single clip — the final duration is snapped to a beat.
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                      {beatPlan.plan.clips.map((planned) => (
+                        <div
+                          key={planned.clip_id}
+                          className="flex items-center gap-2 rounded bg-black/25 px-2 py-1 text-[10px]"
+                          title={`cut ${formatClock(planned.cut_time, true)} · beat ${formatClock(
+                            planned.beat_time,
+                            true,
+                          )} · snap error ${planned.snap_error.toFixed(2)}s`}
+                        >
+                          <span className="w-4 shrink-0 font-mono text-slate-500">
+                            {planned.index + 1}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-slate-200">{planned.label}</span>
+                          <span className="shrink-0 font-mono text-slate-400">
+                            {formatDuration(planned.original_duration)} → {formatDuration(planned.duration)}
+                          </span>
+                          <span
+                            className={cn(
+                              "w-12 shrink-0 text-right font-mono",
+                              Math.abs(planned.shift) > 0.001 ? "text-accent-soft" : "text-slate-500",
+                            )}
+                          >
+                            {planned.shift >= 0 ? "+" : ""}
+                            {planned.shift.toFixed(2)}s
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-[10px] leading-snug text-slate-500">
+                      Beat-synced cuts apply automatically when you compile with music enabled. Clips can be
+                      trimmed/extended within ±{beatPlan.plan.tolerance ?? beatTolerance}s.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </section>
+
             {/* standalone subtitle downloads */}
             <section className="space-y-2 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
               <div className="flex flex-wrap items-center gap-2">
@@ -700,7 +1170,30 @@ export function ExportModal({
                               GPU failed — fell back to CPU
                             </span>
                           )}
+                          {exportResult.music?.filename && (
+                            <span className="chip border-emerald-500/20 bg-emerald-500/10 py-0.5 text-[10px] text-emerald-200">
+                              Music: {exportResult.music.filename}
+                            </span>
+                          )}
+                          {exportResult.beat_sync && (
+                            <span className="chip border-accent/30 bg-accent/10 py-0.5 text-[10px] text-accent-soft">
+                              Beat-sync: {Math.round(exportResult.beat_sync.bpm * 10) / 10} BPM ·{" "}
+                              {(exportResult.beat_sync.cut_times || []).length} cuts
+                            </span>
+                          )}
                         </div>
+                        {exportResult.beat_sync && (exportResult.beat_sync.cut_times || []).length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {(exportResult.beat_sync.cut_times || []).map((cut, index) => (
+                              <span
+                                key={`${cut}-${index}`}
+                                className="rounded bg-black/25 px-1.5 py-0.5 font-mono text-[9px] text-emerald-200/80"
+                              >
+                                cut @ {formatClock(cut, true)}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
                     {exportResult.warnings.length > 0 && (

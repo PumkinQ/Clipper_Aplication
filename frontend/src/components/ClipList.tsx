@@ -2,11 +2,14 @@
 
 import { useEffect, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
   Captions,
   ChevronDown,
   ChevronRight,
   Clock,
   Flame,
+  GripVertical,
   Plus,
   SlidersHorizontal,
   Trash2,
@@ -42,6 +45,17 @@ interface ClipCardProps {
   onRename: (clipId: string, label: string) => void;
   onTrim: (clipId: string, start: number, end: number) => Promise<boolean>;
   onDelete: (clipId: string) => void;
+  onMoveUp: () => void;
+  onMoveDown: () => void;
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  dragging: boolean;
+  dragOver: boolean;
+  onDragStart: () => void;
+  onDragEnd: () => void;
+  onDragOver: () => void;
+  onDragLeave: () => void;
+  onDrop: () => void;
   disabled?: boolean;
 }
 
@@ -55,6 +69,17 @@ function ClipCard({
   onRename,
   onTrim,
   onDelete,
+  onMoveUp,
+  onMoveDown,
+  canMoveUp,
+  canMoveDown,
+  dragging,
+  dragOver,
+  onDragStart,
+  onDragEnd,
+  onDragOver,
+  onDragLeave,
+  onDrop,
   disabled,
 }: ClipCardProps) {
   const [labelDraft, setLabelDraft] = useState(clip.label);
@@ -109,6 +134,29 @@ function ClipCard({
     <div
       role="button"
       tabIndex={0}
+      draggable={!disabled}
+      onDragStart={(event) => {
+        event.dataTransfer.effectAllowed = "move";
+        try {
+          event.dataTransfer.setData("text/plain", clip.id);
+        } catch {
+          // Ignore browsers that restrict custom drag data.
+        }
+        onDragStart();
+      }}
+      onDragEnd={onDragEnd}
+      onDragOver={(event) => {
+        if (!disabled) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "move";
+          onDragOver();
+        }
+      }}
+      onDragLeave={onDragLeave}
+      onDrop={(event) => {
+        event.preventDefault();
+        onDrop();
+      }}
       onClick={() => onSelect(clip.id)}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) return;
@@ -123,9 +171,18 @@ function ClipCard({
           ? "border-accent/60 bg-accent/[0.09] shadow-[0_0_0_1px_rgba(139,92,246,0.25),0_8px_26px_rgba(0,0,0,0.25)]"
           : "border-white/[0.06] bg-white/[0.025] hover:border-white/15 hover:bg-white/[0.05]",
         !clip.selected && "opacity-70",
+        dragging && "opacity-40",
+        dragOver && "ring-2 ring-accent/70 ring-offset-2 ring-offset-ink-950",
       )}
     >
       <div className="flex items-center gap-2">
+        <span
+          className="cursor-grab text-slate-600 transition hover:text-slate-300 active:cursor-grabbing"
+          title="Drag to reorder the compilation"
+          aria-hidden
+        >
+          <GripVertical className="h-3.5 w-3.5" />
+        </span>
         <span
           className={cn(
             "flex h-5 min-w-[20px] items-center justify-center rounded-md px-1 font-mono text-[10px] font-bold",
@@ -155,22 +212,47 @@ function ClipCard({
             {scorePercent}
           </span>
         )}
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation();
-            onDelete(clip.id);
-          }}
-          disabled={disabled}
-          className={cn(
-            "rounded-md p-1 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40",
-            clip.score <= 0 && "ml-auto",
-          )}
-          title="Delete clip"
-          aria-label={`Delete clip ${clip.label}`}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </button>
+        <div className={cn("flex items-center gap-0.5", clip.score <= 0 && "ml-auto")}>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onMoveUp();
+            }}
+            disabled={disabled || !canMoveUp}
+            className="rounded-md p-1 text-slate-500 transition hover:bg-white/[0.08] hover:text-slate-200 disabled:opacity-25 disabled:hover:bg-transparent"
+            title="Move clip up (earlier in compilation)"
+            aria-label={`Move ${clip.label} up`}
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onMoveDown();
+            }}
+            disabled={disabled || !canMoveDown}
+            className="rounded-md p-1 text-slate-500 transition hover:bg-white/[0.08] hover:text-slate-200 disabled:opacity-25 disabled:hover:bg-transparent"
+            title="Move clip down (later in compilation)"
+            aria-label={`Move ${clip.label} down`}
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onDelete(clip.id);
+            }}
+            disabled={disabled}
+            className="rounded-md p-1 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+            title="Delete clip"
+            aria-label={`Delete clip ${clip.label}`}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       {selected ? (
@@ -286,6 +368,7 @@ export interface ClipListProps {
   onAddClip: () => void;
   canAddClip: boolean;
   adding: boolean;
+  onReorder: (clipIds: string[]) => void;
   busy?: boolean;
   duration: number;
 }
@@ -309,10 +392,24 @@ export function ClipList({
   onAddClip,
   canAddClip,
   adding,
+  onReorder,
   busy,
   duration,
 }: ClipListProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+
+  const moveClip = (from: number, to: number) => {
+    if (from === to || to < 0 || to >= clips.length) return;
+    if (busy || detecting) return;
+    const next = [...clips];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    onReorder(next.map((clip) => clip.id));
+  };
+
+  const reorderDisabled = !!busy || detecting;
 
   return (
     <div className="panel flex h-full min-h-0 flex-col overflow-hidden">
@@ -460,7 +557,29 @@ export function ClipList({
                 onRename={onRename}
                 onTrim={onTrim}
                 onDelete={onDelete}
-                disabled={busy || detecting}
+                onMoveUp={() => moveClip(index, index - 1)}
+                onMoveDown={() => moveClip(index, index + 1)}
+                canMoveUp={index > 0}
+                canMoveDown={index < clips.length - 1}
+                dragging={dragIndex === index}
+                dragOver={dragOverIndex === index && dragIndex !== null && dragIndex !== index}
+                onDragStart={() => setDragIndex(index)}
+                onDragEnd={() => {
+                  setDragIndex(null);
+                  setDragOverIndex(null);
+                }}
+                onDragOver={() => {
+                  if (dragOverIndex !== index) setDragOverIndex(index);
+                }}
+                onDragLeave={() => {
+                  if (dragOverIndex === index) setDragOverIndex(null);
+                }}
+                onDrop={() => {
+                  if (dragIndex !== null) moveClip(dragIndex, index);
+                  setDragIndex(null);
+                  setDragOverIndex(null);
+                }}
+                disabled={reorderDisabled}
               />
             ))
           )}

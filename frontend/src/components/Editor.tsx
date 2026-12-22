@@ -8,6 +8,7 @@ import {
   Captions,
   Film,
   FolderOpen,
+  Layers,
   Palette,
   Rocket,
   Scissors,
@@ -20,6 +21,7 @@ import {
   deleteClip,
   deleteClipCaptions,
   deleteExport,
+  deleteProjectMusic,
   detectHighlights,
   downloadClipSections,
   getFonts,
@@ -28,10 +30,13 @@ import {
   listExports,
   openExportFolder,
   patchClip,
+  reorderClips,
   requestSubtitles,
+  setLocalProjectMusic,
   startExport,
   startTranscription,
   updateClipCaptions,
+  uploadProjectMusic,
   waitForJob,
 } from "@/lib/api";
 import {
@@ -58,6 +63,7 @@ import type {
   FontsResponse,
   Job,
   Project,
+  ProjectMusicEntry,
   SourceType,
 } from "@/lib/types";
 import { CaptionsPanel } from "./CaptionsPanel";
@@ -556,6 +562,83 @@ export function Editor({ projectId }: { projectId: string }) {
     [project, selectedClipId, push],
   );
 
+  const handleReorderClips = useCallback(
+    async (clipIds: string[]) => {
+      if (!project) return;
+      const previousClips = project.clips;
+      const byId = new Map(previousClips.map((clip) => [clip.id, clip]));
+      const nextClips = clipIds
+        .map((id) => byId.get(id))
+        .filter((clip): clip is Clip => Boolean(clip));
+      setProject((prev) => (prev ? { ...prev, clips: nextClips } : prev));
+      try {
+        const res = await reorderClips(project.id, clipIds);
+        if (mountedRef.current) {
+          setProject((prev) => (prev ? { ...prev, clips: res.clips } : prev));
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setProject((prev) => (prev ? { ...prev, clips: previousClips } : prev));
+        }
+        push("error", errorMessage(err));
+      }
+    },
+    [project, push],
+  );
+
+  const handleUploadMusic = useCallback(
+    async (file: File): Promise<ProjectMusicEntry | null> => {
+      if (!project) return null;
+      try {
+        const res = await uploadProjectMusic(project.id, file);
+        if (mountedRef.current) {
+          setProject((prev) => (prev ? { ...prev, music: res.music } : prev));
+        }
+        push("success", `Background music set: ${res.music?.filename || file.name}`);
+        return res.music ?? null;
+      } catch (err) {
+        push("error", errorMessage(err));
+        return null;
+      }
+    },
+    [project, push],
+  );
+
+  const handlePickLocalMusic = useCallback(
+    async (path: string): Promise<ProjectMusicEntry | null> => {
+      if (!project) return null;
+      try {
+        const res = await setLocalProjectMusic(project.id, path);
+        if (mountedRef.current) {
+          setProject((prev) => (prev ? { ...prev, music: res.music } : prev));
+        }
+        push("success", `Background music set: ${res.music?.filename || path}`);
+        return res.music ?? null;
+      } catch (err) {
+        push("error", errorMessage(err));
+        return null;
+      }
+    },
+    [project, push],
+  );
+
+  const handleRemoveMusic = useCallback(async () => {
+    if (!project) return;
+    try {
+      await deleteProjectMusic(project.id);
+      if (mountedRef.current) {
+        setProject((prev) => (prev ? { ...prev, music: null } : prev));
+      }
+      push("success", "Background music removed.");
+    } catch (err) {
+      push("error", errorMessage(err));
+    }
+  }, [project, push]);
+
+  const handleMusicChanged = useCallback((music: ProjectMusicEntry | null) => {
+    setProject((prev) => (prev ? { ...prev, music } : prev));
+  }, []);
+
   const handleAddClip = useCallback(async () => {
     if (!project || adding) return;
     if (detectingRef.current || transcribingRef.current || exportRunningRef.current) {
@@ -684,6 +767,7 @@ export function Editor({ projectId }: { projectId: string }) {
           model_size: transcribeOptions.model_size,
           language: transcribeOptions.language,
           use_vad: transcribeOptions.use_vad,
+          initial_prompt: transcribeOptions.initial_prompt?.trim() || null,
         });
         if (mountedRef.current) setTranscribeJob(accepted.job);
         const final = await waitForJob(
@@ -762,6 +846,12 @@ export function Editor({ projectId }: { projectId: string }) {
     setExportModalOpen(true);
     void fetchExports();
   }, [fetchExports]);
+
+  const handleOpenCompileModal = useCallback(() => {
+    handleExportSettingsChange({ mode: "merged" });
+    setExportModalOpen(true);
+    void fetchExports();
+  }, [handleExportSettingsChange, fetchExports]);
 
   const handleDownloadSubtitles = useCallback(
     async (format: "srt" | "ass", clipId?: string | null): Promise<boolean> => {
@@ -1091,6 +1181,16 @@ export function Editor({ projectId }: { projectId: string }) {
           <SystemBar compact onError={(message) => push("error", message)} />
           <button
             type="button"
+            onClick={handleOpenCompileModal}
+            className="btn-secondary px-3 py-2 text-xs"
+            title="Compile the checked clips in order with transitions, music and beat-synced cuts"
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Compile Selected Clips</span>
+            <span className="sm:hidden">Compile</span>
+          </button>
+          <button
+            type="button"
             onClick={handleOpenExportModal}
             className={cn("btn-primary px-3.5 py-2 text-xs", exportRunning && "opacity-90")}
             title="Open export options"
@@ -1125,6 +1225,7 @@ export function Editor({ projectId }: { projectId: string }) {
               onAddClip={() => void handleAddClip()}
               canAddClip={canAddClip}
               adding={adding}
+              onReorder={(clipIds) => void handleReorderClips(clipIds)}
               busy={detecting || transcribing || exportRunning}
               duration={project.duration || 0}
             />
@@ -1163,8 +1264,16 @@ export function Editor({ projectId }: { projectId: string }) {
               showCaptions={exportSettings.captions_enabled}
               aspect={exportSettings.aspect}
               verticalFill={exportSettings.vertical_fill}
+              verticalScale={exportSettings.vertical_scale}
+              verticalOffsetY={exportSettings.vertical_offset_y}
+              blurSigma={exportSettings.blur_sigma}
+              darken={exportSettings.darken}
               onAspectChange={setAspect}
               onVerticalFillChange={setVerticalFill}
+              onVerticalScaleChange={(value) => handleExportSettingsChange({ vertical_scale: value })}
+              onVerticalOffsetYChange={(value) => handleExportSettingsChange({ vertical_offset_y: value })}
+              onBlurSigmaChange={(value) => handleExportSettingsChange({ blur_sigma: value })}
+              onDarkenChange={(value) => handleExportSettingsChange({ darken: value })}
               currentTime={currentTime}
               playing={playing}
               onTimeChange={setCurrentTime}
@@ -1279,6 +1388,11 @@ export function Editor({ projectId }: { projectId: string }) {
         fps={project.fps || 0}
         clips={clips}
         captions={captions}
+        music={project.music ?? null}
+        onUploadMusic={handleUploadMusic}
+        onPickLocalMusic={handlePickLocalMusic}
+        onRemoveMusic={handleRemoveMusic}
+        onMusicChanged={handleMusicChanged}
         style={captionStyle}
         settings={exportSettings}
         onSettingsChange={handleExportSettingsChange}

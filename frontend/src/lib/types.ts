@@ -148,11 +148,100 @@ export interface ExportEntry {
   clip_ids: string[];
   label: string;
   aspect?: AspectRatio;
+  vertical_fill?: VerticalFill | null;
+  vertical_scale?: number | null;
+  vertical_offset_y?: number | null;
+  blur_sigma?: number | null;
+  darken?: boolean | null;
   transition?: TransitionName | null;
+  music?: MusicInfo | null;
+  beat_sync?: BeatSyncInfo | null;
+  bpm?: number | null;
   subtitles?: ExportSubtitleFile[];
   created_at: string;
   url?: string;
   exists?: boolean;
+}
+
+export interface MusicInfo {
+  filename: string;
+  path?: string;
+  enabled?: boolean;
+  original_volume?: number;
+  music_volume?: number;
+  music_start?: number;
+  fade_out?: boolean;
+  fade_duration?: number;
+}
+
+export interface MusicAnalysis {
+  bpm: number;
+  beat_times: number[];
+  duration: number;
+  method: string;
+}
+
+export interface ProjectMusicEntry {
+  source: "upload" | "local";
+  filename: string;
+  original_name?: string;
+  file?: string;
+  path?: string;
+  size?: number;
+  uploaded_at?: string;
+  analysis?: MusicAnalysis | null;
+  exists?: boolean;
+  url?: string;
+}
+
+export interface BeatSyncClipPlan {
+  clip_id: string;
+  label: string;
+  index: number;
+  original_start: number;
+  original_end: number;
+  start: number;
+  end: number;
+  original_duration: number;
+  duration: number;
+  shift: number;
+  cut_time: number;
+  beat_time: number;
+  snap_error: number;
+  is_last?: boolean;
+}
+
+export interface BeatSyncPlan {
+  bpm: number;
+  beat_times: number[];
+  music_duration?: number;
+  method?: string;
+  tolerance?: number;
+  music_start?: number;
+  transition?: string;
+  transition_duration?: number;
+  clips: BeatSyncClipPlan[];
+  cut_times: number[];
+  timeline_duration?: number;
+  total_shift?: number;
+}
+
+export interface BeatPlanResponse {
+  project_id: string;
+  analysis: MusicAnalysis;
+  plan: BeatSyncPlan;
+  music?: ProjectMusicEntry | null;
+}
+
+export interface BeatSyncInfo {
+  bpm: number;
+  method?: string;
+  tolerance?: number;
+  music_start?: number;
+  cut_times: number[];
+  timeline_duration?: number;
+  total_shift?: number;
+  clips?: BeatSyncClipPlan[];
 }
 
 export interface ClipMediaEntry {
@@ -196,6 +285,8 @@ export interface ExportJobResult {
   warnings: string[];
   encoder: string;
   gpu_fallback: boolean;
+  music?: MusicInfo | null;
+  beat_sync?: BeatSyncInfo | null;
 }
 
 export interface Project {
@@ -221,6 +312,7 @@ export interface Project {
   clips: Clip[];
   captions: Record<string, CaptionDoc>;
   exports: ExportEntry[];
+  music?: ProjectMusicEntry | null;
   error?: string | null;
   waveform_points?: number;
   created_at?: string;
@@ -285,13 +377,19 @@ export interface CaptionStyle {
   primary_color: string;
   highlight_color: string;
   outline_color: string;
+  background_color: string;
+  background_box: boolean;
   outline: number;
   shadow: number;
   position: CaptionPosition;
   bold: boolean;
+  italic: boolean;
   uppercase: boolean;
   words_per_caption: number;
   margin_pct: number;
+  margin_l: number | null;
+  margin_r: number | null;
+  margin_v: number | null;
 }
 
 export interface ExportSettings {
@@ -302,9 +400,21 @@ export interface ExportSettings {
   transition_duration: number;
   aspect: AspectRatio;
   vertical_fill: VerticalFill;
+  vertical_scale: number;
+  vertical_offset_y: number;
+  blur_sigma: number;
+  darken: boolean;
   fade_in: boolean;
   fade_out: boolean;
   fade_duration: number;
+  music_enabled: boolean;
+  original_volume: number;
+  music_volume: number;
+  music_start: number;
+  music_fade_out: boolean;
+  music_fade_duration: number;
+  beat_sync: boolean;
+  beat_sync_tolerance: number;
 }
 
 export interface ExportRequestPayload extends ExportSettings {
@@ -317,6 +427,7 @@ export interface TranscribeRequest {
   model_size?: string | null;
   language?: string;
   use_vad?: boolean;
+  initial_prompt?: string | null;
 }
 
 export interface Job {

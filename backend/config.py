@@ -59,8 +59,8 @@ class AppConfig(BaseModel):
     encoder_quality: int = Field(default=20, ge=0, le=51)
 
     # Caption defaults (the UI can override these per request).
-    whisper_model: str = "base"
-    whisper_language: str = "auto"
+    whisper_model: str = "small"
+    whisper_language: str = "id"
 
     # Optional explicit binary locations. Empty string => auto-detect.
     ffmpeg_path: str = ""
@@ -79,7 +79,7 @@ class AppConfig(BaseModel):
     @field_validator("whisper_model")
     @classmethod
     def _validate_whisper_model(cls, value: str) -> str:
-        allowed = {"tiny", "base", "small", "medium", "large-v3", "turbo"}
+        allowed = {"tiny", "base", "small", "medium", "large-v3", "large-v3-turbo", "turbo"}
         value = (value or "base").lower()
         if value not in allowed:
             raise ValueError(f"whisper_model must be one of {sorted(allowed)}")

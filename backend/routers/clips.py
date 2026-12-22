@@ -51,6 +51,10 @@ class ClipPatch(BaseModel):
     score: float | None = Field(default=None, ge=0, le=1)
 
 
+class ClipReorder(BaseModel):
+    clip_ids: list[str]
+
+
 def _require(project_id: str) -> dict[str, Any]:
     project = load_project(project_id)
     if project is None:
@@ -101,7 +105,12 @@ def start_detection(project_id: str, params: DetectionParams) -> dict[str, Any]:
 
 
 def _normalize_clips(raw_clips: list[ClipModel], duration: float) -> list[dict[str, Any]]:
-    """Validate bounds, sort chronologically and reject overlaps."""
+    """Validate bounds, reject overlaps and preserve the submitted order.
+
+    The list order is the compilation/export order chosen by the user, so it is
+    intentionally NOT sorted chronologically here; overlap validation runs over
+    a chronologically sorted copy.
+    """
     normalized: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for clip in raw_clips:
@@ -124,8 +133,8 @@ def _normalize_clips(raw_clips: list[ClipModel], duration: float) -> list[dict[s
                 "label": (clip.label or "Custom clip").strip()[:80] or "Custom clip",
             }
         )
-    normalized.sort(key=lambda c: (c["start"], c["end"]))
-    for previous, current in zip(normalized, normalized[1:]):
+    chronological = sorted(normalized, key=lambda c: (c["start"], c["end"]))
+    for previous, current in zip(chronological, chronological[1:]):
         if current["start"] < previous["end"] - 0.011:
             raise HTTPException(
                 status_code=400,
@@ -149,6 +158,27 @@ def replace_clips(project_id: str, payload: ClipListUpdate) -> dict[str, Any]:
 
     project = mutate_project(project_id, _apply)
     return {"clips": project["clips"], "captions": project.get("captions") or {}}
+
+
+@router.post("/reorder")
+def reorder_clips(project_id: str, payload: ClipReorder) -> dict[str, Any]:
+    """Persist the user's compilation order for clips."""
+    project = _require(project_id)
+    existing = project.get("clips") or []
+    by_id = {c["id"]: c for c in existing}
+    if len(payload.clip_ids) != len(existing) or set(payload.clip_ids) != set(by_id):
+        raise HTTPException(
+            status_code=400,
+            detail="clip_ids must contain every existing clip id exactly once.",
+        )
+    ordered = [by_id[cid] for cid in payload.clip_ids]
+
+    def _apply(p: dict[str, Any]) -> dict[str, Any]:
+        p["clips"] = ordered
+        return p
+
+    project = mutate_project(project_id, _apply)
+    return {"clips": project["clips"]}
 
 
 @router.post("")

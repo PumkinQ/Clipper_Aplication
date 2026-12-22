@@ -24,13 +24,17 @@ from urllib.parse import quote
 from pydantic import BaseModel, Field
 
 from config import FONTS_DIR, load_config
+from services.beat_sync import analyze_music, plan_beat_sync
 from services.hardware import detect_hardware
 from services.jobs import Job
 from services.media import MediaToolError, probe_media, run_ffmpeg_with_progress
 from services.projects import (
+    AUDIO_ONLY_SUFFIXES,
     clip_media_path,
+    clip_source_bounds,
     export_dir,
     load_project,
+    music_path_for,
     mutate_project,
     now_iso,
     project_dir,
@@ -70,10 +74,26 @@ class ExportRequest(BaseModel):
     transition_duration: float = Field(default=0.8, ge=0.1, le=3.0)
     aspect: Literal["original", "vertical"] = "original"
     vertical_fill: Literal["crop", "blur"] = "crop"
+    # Adjustable 9:16 blurred-background framing.
+    vertical_scale: float = Field(default=100.0, ge=50.0, le=150.0)
+    vertical_offset_y: float = Field(default=0.0, ge=-50.0, le=50.0)
+    blur_sigma: float = Field(default=36.0, ge=0.0, le=100.0)
+    darken: bool = True
+    # Fades.
     fade_in: bool = True
     fade_out: bool = True
     fade_duration: float = Field(default=0.5, ge=0.1, le=2.0)
     subtitles_sidecar: bool = True
+    # Background music mixing + beat-synced cuts.
+    music_enabled: bool = False
+    music_path: str | None = None
+    original_volume: float = Field(default=100.0, ge=0.0, le=100.0)
+    music_volume: float = Field(default=25.0, ge=0.0, le=100.0)
+    music_start: float = Field(default=0.0, ge=0.0)
+    music_fade_out: bool = True
+    music_fade_duration: float = Field(default=1.5, ge=0.2, le=6.0)
+    beat_sync: bool = False
+    beat_sync_tolerance: float = Field(default=2.0, ge=0.0, le=5.0)
 
 
 @dataclass
@@ -122,17 +142,37 @@ def output_frame(project: dict[str, Any], request: ExportRequest) -> tuple[int, 
     return width, height, fps
 
 
-def _base_filters(aspect: str, vertical_fill: str, out_w: int, out_h: int, fps: float) -> tuple[list[str], str]:
+def _base_filters(
+    aspect: str,
+    vertical_fill: str,
+    out_w: int,
+    out_h: int,
+    fps: float,
+    *,
+    scale_pct: float = 100.0,
+    offset_y: float = 0.0,
+    blur_sigma: float = 36.0,
+    darken: bool = True,
+) -> tuple[list[str], str]:
     """Filter statements that scale/frame the source video to the output size."""
     fps_expr = f"fps={fps:g}"
     if aspect == "vertical":
         upscale = f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=bicubic"
         if vertical_fill == "blur":
+            bg_chain = [upscale, f"crop={out_w}:{out_h}"]
+            if blur_sigma and blur_sigma > 0.2:
+                bg_chain.append(f"gblur=sigma={float(blur_sigma):.1f}")
+            if darken:
+                bg_chain.append("eq=brightness=-0.15")
+            fg_w = int(round(out_w * (float(scale_pct) / 100.0)))
+            fg_w = max(2, fg_w - (fg_w % 2))
+            y_offset_px = int(round(out_h * (float(offset_y) / 100.0)))
+            y_expr = f"(H-h)/2{y_offset_px:+d}" if y_offset_px else "(H-h)/2"
             statements = [
                 f"[0:v]split=2[bgsrc][fgsrc]",
-                f"[bgsrc]{upscale},crop={out_w}:{out_h},gblur=sigma=36,eq=brightness=-0.12[bgb]",
-                f"[fgsrc]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=bicubic[fgs]",
-                f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,{fps_expr}[vbase]",
+                f"[bgsrc]{','.join(bg_chain)}[bgb]",
+                f"[fgsrc]scale={fg_w}:-2:flags=bicubic[fgs]",
+                f"[bgb][fgs]overlay=(W-w)/2:{y_expr},setsar=1,{fps_expr}[vbase]",
             ]
         else:
             statements = [
@@ -141,6 +181,64 @@ def _base_filters(aspect: str, vertical_fill: str, out_w: int, out_h: int, fps: 
         return statements, "vbase"
     statements = [f"[0:v]scale={out_w}:{out_h}:flags=bicubic,setsar=1,{fps_expr}[vbase]"]
     return statements, "vbase"
+
+
+def _audio_graph(
+    base_label: str,
+    duration: float,
+    *,
+    apply_fade_in: bool,
+    apply_fade_out: bool,
+    fade_duration: float,
+    original_volume: float,
+    music: dict[str, Any] | None,
+    music_input_index: int | None,
+    music_fade_out: bool = True,
+    music_fade_duration: float = 1.5,
+) -> list[str]:
+    """Build audio filter statements mapping ``base_label`` (+ optional music) to ``[aout]``."""
+    duration = max(0.05, float(duration))
+    statements: list[str] = []
+    orig_gain = max(0.0, min(2.0, float(original_volume)))
+    has_music = bool(music and music_input_index is not None and float(music.get("volume", 0.0)) > 0.0)
+    if has_music:
+        assert music is not None and music_input_index is not None
+        m_vol = max(0.0, min(2.0, float(music.get("volume", 0.0))))
+        m_start = max(0.0, float(music.get("start", 0.0)))
+        m_chain: list[str] = []
+        if m_start > 0.0:
+            m_chain.append(f"atrim=start={m_start:.3f}")
+            m_chain.append("asetpts=PTS-STARTPTS")
+        m_chain.append(f"volume={m_vol:.4f}")
+        statements.append(f"[{music_input_index}:a]{','.join(m_chain)}[m]")
+        statements.append(f"{base_label}volume={orig_gain:.4f}[oa]")
+        statements.append(
+            "[oa][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
+        )
+        current = "[mixed]"
+    else:
+        statements.append(f"{base_label}volume={orig_gain:.4f}[mixed]")
+        current = "[mixed]"
+
+    post: list[str] = []
+    if apply_fade_in:
+        fd = min(float(fade_duration), max(0.05, duration / 4.0))
+        post.append(f"afade=t=in:st=0:d={fd:.3f}")
+    music_fade = bool(has_music and music_fade_out)
+    if apply_fade_out or music_fade:
+        fade_out_d = 0.0
+        if apply_fade_out:
+            fade_out_d = max(fade_out_d, min(float(fade_duration), max(0.05, duration / 4.0)))
+        if music_fade:
+            fade_out_d = max(
+                fade_out_d, min(float(music_fade_duration), max(0.05, duration / 2.0))
+            )
+        post.append(f"afade=t=out:st={max(0.0, duration - fade_out_d):.3f}:d={fade_out_d:.3f}")
+    if post:
+        statements.append(f"{current}{','.join(post)}[aout]")
+    else:
+        statements.append(f"{current}anull[aout]")
+    return statements
 
 
 def _encode_args(ctx: RenderContext) -> list[str]:
@@ -266,14 +364,32 @@ def _render_single_clip(
     fade_duration: float,
     ctx: RenderContext,
     on_progress: Callable[[float], None] | None,
+    vertical_scale: float = 100.0,
+    vertical_offset_y: float = 0.0,
+    blur_sigma: float = 36.0,
+    darken: bool = True,
+    original_volume: float = 1.0,
+    music: dict[str, Any] | None = None,
+    music_fade_out: bool = True,
+    music_fade_duration: float = 1.5,
 ) -> None:
     start = float(clip.get("media_offset", clip["start"]))
-    duration = max(0.05, float(clip["end"]) - float(clip["start"]))
 
-    statements, base_label = _base_filters(aspect, vertical_fill, out_w, out_h, fps)
+    statements, base_label = _base_filters(
+        aspect,
+        vertical_fill,
+        out_w,
+        out_h,
+        fps,
+        scale_pct=vertical_scale,
+        offset_y=vertical_offset_y,
+        blur_sigma=blur_sigma,
+        darken=darken,
+    )
     post_video: list[str] = []
     if ass_rel:
         post_video.append(f"ass=filename={ass_rel}:fontsdir={fonts_rel}")
+    duration = max(0.05, float(clip["end"]) - float(clip["start"]))
     fd = min(fade_duration, max(0.05, duration / 4.0))
     if apply_fade_in:
         post_video.append(f"fade=t=in:st=0:d={fd:.3f}")
@@ -284,24 +400,30 @@ def _render_single_clip(
     else:
         statements.append(f"[{base_label}]null[vout]")
 
-    post_audio: list[str] = []
-    if apply_fade_in:
-        post_audio.append(f"afade=t=in:st=0:d={fd:.3f}")
-    if apply_fade_out:
-        post_audio.append(f"afade=t=out:st={max(0.0, duration - fd):.3f}:d={fd:.3f}")
-    if post_audio:
-        statements.append(f"[0:a]{','.join(post_audio)}[aout]")
-    else:
-        statements.append("[0:a]anull[aout]")
+    use_music = bool(music and music.get("path") and float(music.get("volume", 0.0)) > 0.0)
+    music_input_index = 1 if use_music else None
+    statements.extend(
+        _audio_graph(
+            "[0:a]",
+            duration,
+            apply_fade_in=apply_fade_in,
+            apply_fade_out=apply_fade_out,
+            fade_duration=fade_duration,
+            original_volume=original_volume,
+            music=music if use_music else None,
+            music_input_index=music_input_index,
+            music_fade_out=music_fade_out,
+            music_fade_duration=music_fade_duration,
+        )
+    )
 
     filter_complex = ";".join(statements)
 
     def build_args() -> list[str]:
-        return [
-            "-ss",
-            f"{start:.3f}",
-            "-i",
-            str(source),
+        args = ["-ss", f"{start:.3f}", "-i", str(source)]
+        if use_music and music is not None:
+            args += ["-stream_loop", "-1", "-i", str(music["path"])]
+        args += [
             "-filter_complex",
             filter_complex,
             "-map",
@@ -316,6 +438,7 @@ def _render_single_clip(
             "+faststart",
             str(output_path),
         ]
+        return args
 
     _execute_ffmpeg(ctx, build_args, total_duration=duration, cwd=workspace, on_progress=on_progress)
 
@@ -333,6 +456,10 @@ def _stitch_merged(
     fade_duration: float,
     ctx: RenderContext,
     on_progress: Callable[[float], None] | None,
+    original_volume: float = 1.0,
+    music: dict[str, Any] | None = None,
+    music_fade_out: bool = True,
+    music_fade_duration: float = 1.5,
 ) -> None:
     count = len(clip_paths)
     statements: list[str] = []
@@ -340,22 +467,34 @@ def _stitch_merged(
     for path in clip_paths:
         inputs += ["-i", str(path)]
 
-    use_fades = fade_in or fade_out
+    use_music = bool(music and music.get("path") and float(music.get("volume", 0.0)) > 0.0)
+    music_input_index = count if use_music else None
+
     if transition == "none":
         total = sum(durations)
         fd = min(fade_duration, max(0.05, total / 4.0))
         labels = "".join(f"[{i}:v][{i}:a]" for i in range(count))
         statements.append(f"{labels}concat=n={count}:v=1:a=1[vc][ac]")
         video_post: list[str] = []
-        audio_post: list[str] = []
         if fade_in:
             video_post.append(f"fade=t=in:st=0:d={fd:.3f}")
-            audio_post.append(f"afade=t=in:st=0:d={fd:.3f}")
         if fade_out:
             video_post.append(f"fade=t=out:st={max(0.0, total - fd):.3f}:d={fd:.3f}")
-            audio_post.append(f"afade=t=out:st={max(0.0, total - fd):.3f}:d={fd:.3f}")
         statements.append(f"[vc]{','.join(video_post)}[vout]" if video_post else "[vc]null[vout]")
-        statements.append(f"[ac]{','.join(audio_post)}[aout]" if audio_post else "[ac]anull[aout]")
+        statements.extend(
+            _audio_graph(
+                "[ac]",
+                total,
+                apply_fade_in=fade_in,
+                apply_fade_out=fade_out,
+                fade_duration=fade_duration,
+                original_volume=original_volume,
+                music=music if use_music else None,
+                music_input_index=music_input_index,
+                music_fade_out=music_fade_out,
+                music_fade_duration=music_fade_duration,
+            )
+        )
     else:
         transition_name = transition if transition in XFADE_TRANSITIONS else "fade"
         # Per-join transition durations capped so xfade never exceeds either clip.
@@ -389,13 +528,23 @@ def _stitch_merged(
             out_label = f"[ax{i}]"
             statements.append(f"{current_a}[{i}:a]acrossfade=d={t:.3f}:c1=tri:c2=tri{out_label}")
             current_a = out_label
-        audio_post = []
-        if fade_in:
-            audio_post.append(f"afade=t=in:st=0:d={fd:.3f}")
-        if fade_out:
-            audio_post.append(f"afade=t=out:st={max(0.0, total - fd):.3f}:d={fd:.3f}")
-        statements.append(f"{current_a}{','.join(audio_post)}[aout]" if audio_post else f"{current_a}anull[aout]")
+        statements.extend(
+            _audio_graph(
+                current_a,
+                total,
+                apply_fade_in=fade_in,
+                apply_fade_out=fade_out,
+                fade_duration=fade_duration,
+                original_volume=original_volume,
+                music=music if use_music else None,
+                music_input_index=music_input_index,
+                music_fade_out=music_fade_out,
+                music_fade_duration=music_fade_duration,
+            )
+        )
 
+    if use_music and music is not None:
+        inputs += ["-stream_loop", "-1", "-i", str(music["path"])]
     filter_complex = ";".join(statements)
 
     def build_args() -> list[str]:
@@ -484,6 +633,52 @@ def _write_sidecars(
     return written
 
 
+def _resolve_export_music_path(project: dict[str, Any], request: ExportRequest) -> Path | None:
+    if request.music_path:
+        candidate = Path(request.music_path).expanduser()
+        if not candidate.is_file():
+            raise ValueError(f"Background music file not found: {candidate}")
+        if candidate.suffix.lower() not in AUDIO_ONLY_SUFFIXES:
+            raise ValueError(
+                f"Unsupported background music format '{candidate.suffix or '?'}'. "
+                f"Supported: {', '.join(sorted(AUDIO_ONLY_SUFFIXES))}"
+            )
+        return candidate
+    return music_path_for(project)
+
+
+def _reapply_plan_to_clips(
+    project: dict[str, Any],
+    clips: list[dict[str, Any]],
+    plan: dict[str, Any],
+) -> None:
+    """Mutate validated clip dicts to use beat-snapped windows and re-resolve media."""
+    by_clip = {item["clip_id"]: item for item in plan.get("clips") or []}
+    full_source = video_path_for(project)
+    for clip in clips:
+        planned = by_clip.get(clip["id"])
+        if not planned:
+            continue
+        start = float(planned["start"])
+        end = float(planned["end"])
+        if end - start < 0.2:
+            continue
+        clip["start"] = start
+        clip["end"] = end
+        if full_source is not None:
+            clip["source_path"] = str(full_source)
+            clip["media_offset"] = start
+            continue
+        section = clip_media_path(project, {**clip, "start": start, "end": end})
+        if section is None:
+            raise ValueError(
+                f"Beat-sync extended clip '{clip.get('label', clip['id'])}' outside its downloaded section. "
+                "Try a smaller tolerance or download a wider range."
+            )
+        clip["source_path"] = str(section["path"])
+        clip["media_offset"] = float(section["offset"])
+
+
 # --------------------------------------------------------------------- export worker
 def render_project_export(project_id: str, request: ExportRequest, job: Job) -> dict[str, Any]:
     """Worker: render selected clips to ``backend/exports/<project_id>/``."""
@@ -494,6 +689,85 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
         raise ValueError("The source video has no audio track, so it cannot be rendered.")
 
     clips = _validate_clips(project, request)
+
+    # ------------------------------------------------------------ music + beat plan
+    music_path: Path | None = None
+    if request.beat_sync:
+        if not request.music_enabled:
+            raise ValueError("Enable background music before using beat-synced cuts.")
+        if request.mode != "merged":
+            raise ValueError("Beat-synced cuts require merged compilation mode.")
+    if request.music_enabled or request.beat_sync:
+        music_path = _resolve_export_music_path(project, request)
+        if music_path is None:
+            raise ValueError(
+                "Background music is enabled but no music file is set for this project. "
+                "Upload or pick a local .mp3/.wav/.m4a first."
+            )
+
+    mix_music: dict[str, Any] | None = None
+    if request.music_enabled and music_path is not None and request.music_volume > 0:
+        mix_music = {
+            "path": str(music_path),
+            "volume": request.music_volume / 100.0,
+            "start": float(request.music_start),
+            "fade_out": bool(request.music_fade_out),
+            "fade_duration": float(request.music_fade_duration),
+        }
+    music_info: dict[str, Any] | None = None
+    if request.music_enabled and music_path is not None:
+        music_info = {
+            "filename": music_path.name,
+            "path": str(music_path),
+            "enabled": True,
+            "original_volume": request.original_volume,
+            "music_volume": request.music_volume,
+            "music_start": request.music_start,
+            "fade_out": request.music_fade_out,
+            "fade_duration": request.music_fade_duration,
+        }
+
+    beat_info: dict[str, Any] | None = None
+    if request.beat_sync and music_path is not None:
+        job.update(progress=1.0, message="Detecting beats and snapping cuts to the music…")
+        try:
+            analysis = analyze_music(music_path)
+            plan_clips: list[dict[str, Any]] = []
+            for clip in clips:
+                min_start, max_end = clip_source_bounds(project, clip)
+                plan_clips.append(
+                    {
+                        "id": clip["id"],
+                        "label": clip["label"],
+                        "start": clip["start"],
+                        "end": clip["end"],
+                        "min_start": min_start,
+                        "max_end": max_end,
+                    }
+                )
+            plan = plan_beat_sync(
+                plan_clips,
+                analysis,
+                transition=request.transition,
+                transition_duration=request.transition_duration,
+                tolerance=request.beat_sync_tolerance,
+                music_start=request.music_start,
+            )
+            _reapply_plan_to_clips(project, clips, plan)
+            beat_info = {
+                "bpm": plan["bpm"],
+                "method": plan["method"],
+                "tolerance": plan["tolerance"],
+                "music_start": plan.get("music_start", 0.0),
+                "cut_times": plan["cut_times"],
+                "timeline_duration": plan["timeline_duration"],
+                "total_shift": plan["total_shift"],
+                "clips": plan["clips"],
+                "beat_times": plan["beat_times"],
+            }
+        except (ValueError, RuntimeError, FileNotFoundError) as exc:
+            raise ValueError(f"Beat-sync failed: {exc}") from exc
+
     workspace = project_dir(project_id)
     exports_dir = export_dir(project_id)
     batch_id = uuid.uuid4().hex[:8]
@@ -576,6 +850,14 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                     fade_duration=request.fade_duration,
                     ctx=ctx,
                     on_progress=on_progress,
+                    vertical_scale=request.vertical_scale,
+                    vertical_offset_y=request.vertical_offset_y,
+                    blur_sigma=request.blur_sigma,
+                    darken=request.darken,
+                    original_volume=request.original_volume / 100.0,
+                    music=mix_music,
+                    music_fade_out=request.music_fade_out,
+                    music_fade_duration=request.music_fade_duration,
                 )
                 sidecars: list[tuple[str, Path]] = []
                 if request.subtitles_sidecar:
@@ -599,6 +881,8 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                         label=label,
                         request=request,
                         subtitles=sidecars,
+                        music_info=music_info,
+                        beat_info=None,
                     )
                 )
         # -------------------------------------------------------------- merged
@@ -653,6 +937,12 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                     fade_duration=request.fade_duration,
                     ctx=ctx,
                     on_progress=on_progress,
+                    vertical_scale=request.vertical_scale,
+                    vertical_offset_y=request.vertical_offset_y,
+                    blur_sigma=request.blur_sigma,
+                    darken=request.darken,
+                    original_volume=1.0,
+                    music=None,
                 )
                 actual = float(probe_media(tmp_video).get("duration") or duration)
                 prepared.append({"clip": clip, "path": tmp_video, "duration": max(0.1, actual)})
@@ -688,6 +978,14 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                     fade_duration=request.fade_duration,
                     ctx=ctx,
                     on_progress=on_progress,
+                    vertical_scale=request.vertical_scale,
+                    vertical_offset_y=request.vertical_offset_y,
+                    blur_sigma=request.blur_sigma,
+                    darken=request.darken,
+                    original_volume=request.original_volume / 100.0,
+                    music=mix_music,
+                    music_fade_out=request.music_fade_out,
+                    music_fade_duration=request.music_fade_duration,
                 )
             else:
                 on_progress = job_progress_mapper(job, 70.0, 98.0, "Stitching clips with transitions…")
@@ -703,6 +1001,10 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                     fade_duration=request.fade_duration,
                     ctx=ctx,
                     on_progress=on_progress,
+                    original_volume=request.original_volume / 100.0,
+                    music=mix_music,
+                    music_fade_out=request.music_fade_out,
+                    music_fade_duration=request.music_fade_duration,
                 )
             label = f"Merged ({len(prepared)} clips)" if len(prepared) > 1 else clips[0]["label"]
             sidecars = []
@@ -751,6 +1053,8 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                     label=label,
                     request=request,
                     subtitles=sidecars,
+                    music_info=music_info,
+                    beat_info=beat_info,
                 )
             )
 
@@ -777,6 +1081,8 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
             "warnings": all_warnings,
             "encoder": "h264_nvenc" if ctx.use_gpu else "libx264",
             "gpu_fallback": ctx.fallback_used,
+            "music": music_info,
+            "beat_sync": beat_info,
         }
     finally:
         for directory in temp_dirs:
@@ -801,6 +1107,8 @@ def _manifest_entry(
     label: str,
     request: ExportRequest,
     subtitles: list[tuple[str, Path]] | None = None,
+    music_info: dict[str, Any] | None = None,
+    beat_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     info: dict[str, Any] = {}
     try:
@@ -829,7 +1137,19 @@ def _manifest_entry(
         "clip_ids": [c["id"] for c in clips],
         "label": label,
         "aspect": request.aspect,
+        "vertical_fill": request.vertical_fill if request.aspect == "vertical" else None,
+        "vertical_scale": request.vertical_scale if request.aspect == "vertical" else None,
+        "vertical_offset_y": request.vertical_offset_y if request.aspect == "vertical" else None,
+        "blur_sigma": request.blur_sigma if request.aspect == "vertical" and request.vertical_fill == "blur" else None,
+        "darken": request.darken if request.aspect == "vertical" and request.vertical_fill == "blur" else None,
         "transition": request.transition if mode == "merged" else None,
+        "music": (
+            {k: v for k, v in music_info.items() if k != "path"} if music_info else None
+        ),
+        "beat_sync": (
+            {k: v for k, v in beat_info.items() if k != "beat_times"} if beat_info else None
+        ),
+        "bpm": beat_info.get("bpm") if beat_info else None,
         "subtitles": subtitle_entries,
         "created_at": now_iso(),
     }

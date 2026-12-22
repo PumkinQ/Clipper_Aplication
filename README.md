@@ -17,13 +17,16 @@ Everything runs locally on your machine: a **FastAPI** backend does the download
   2. The editor previews moments using the embedded YouTube player with `wavesurfer.js` (and a full-video `<video>` preview for local/uploaded files), so you choose clips before any full-quality download.
   3. **Export selected clips** downloads only the selected time ranges with `yt-dlp` section downloading (`--download-sections` / `--force-keyframes-at-cuts`, with an explicit `--ffmpeg-location`), then renders them. The `sections saved` counter in the editor shows which clips are already on disk; exporting a clip that has no section yet triggers its range download automatically (the Export dialog shows a download phase before rendering). Trimming or adding a clip re-downloads only the missing range.
 - **Highlight detection** combining audio energy spikes with an optional YouTube heatmap — sensitivity, pre/post padding, minimum duration, minimum gap and max clips are adjustable; re-detect at any time.
-- **Clip editing** — include/exclude clips, rename, trim with time inputs or *Start here / End here* buttons, drag clip edges on the waveform, and add custom clips from free gaps in the source.
-- **Word-level captions** with faster-whisper (tiny / base / small / medium, language auto-detect or forced, optional voice activity detection). Transcription runs strictly on the selected clip/section windows (never the full video). Captions are editable line-by-line with start/end times; changes re-sync word highlight timings.
-- **Live caption preview** that mirrors the backend ASS chunking (words per line, active-word highlighting, font, size, colors, outline, shadow, position, uppercase, bold, margin).
+- **Clip editing** — include/exclude clips, rename, trim with time inputs or *Start here / End here* buttons, drag clip edges on the waveform, **reorder clips with Up/Down buttons or drag-and-drop** (list order is the compilation order), and add custom clips from free gaps in the source.
+- **High-accuracy Indonesian captions (default)** with faster-whisper — `tiny`, `base`, `small` (default), `medium` and `large-v3-turbo`; language defaults to **Indonesian (`id`)** while auto-detect and other languages remain selectable. Clip audio is pre-cleaned for speech (`highpass=f=80,lowpass=f=8000,loudnorm`, 16 kHz mono) before Whisper runs with `vad_filter=True` (tuned `vad_parameters`), `beam_size=5`, `condition_on_previous_text=True` and `word_timestamps=True`. The optional **Context / Vocabulary Prompt** is passed as Whisper's `initial_prompt` to bias names, jargon and regional terms. Transcription runs strictly on the selected clip/section windows (never the full video). Captions are editable line-by-line with start/end times; changes re-sync word highlight timings.
+- **Full `.ass` caption styling with live video overlay preview** — font family (system + custom fonts from `backend/fonts/`), font size, **bold**, **italic**, uppercase, primary / active-highlight / outline / background-box colors, background box (`BorderStyle=3`), explicit **Margin L / R / V**, alignment (bottom / center / top), max words per caption (2–5), outline thickness and drop shadow. The preview overlays captions on the video using the same font, colors and margins as the exported `.ass` file.
 - **wavesurfer.js timeline** with precomputed peaks, clip regions, focus-clip / full-video zoom and direct seeking.
+- **Review-then-compile workflow** — the header **Compile Selected Clips** button opens a dedicated compilation panel that keeps the checked clips in their reordered sequence (preview, trim/extend, captions and include toggles stay in the editor) and renders one MP4 with transitions, background music and beat-synced cuts.
 - **FFmpeg renderer**
   - Individual MP4 per clip or one merged compilation.
-  - Original aspect ratio or vertical 9:16 with **center crop** or **blurred background** fill.
+  - Original aspect ratio, vertical 9:16 **center crop**, or **Vertical 9:16 — Blurred Background (Recommended)** with adjustable framing: foreground **scale/zoom 50–150%**, **Y offset**, background **blur strength** and optional **background darkening** (FFmpeg `split` → blurred/darkened 1080×1920 background + scaled foreground overlay at the Y offset, then `.ass` burn-in). The editor previews the blurred framing live while you drag the sliders.
+  - **Background music** — upload `.mp3` / `.wav` / `.m4a` or pick a local file; set separate **original audio** and **music** volumes (defaults 100% / 25%), a **music start offset** and an optional **auto music fade-out** at the end of the compilation. Audio is mixed with FFmpeg `amix`.
+  - **Auto Beat-Sync Cuts to Music** (merged compilations with background music) — detects BPM and beat timestamps with `librosa.beat.beat_track` (falling back to onset-energy peaks), then trims or extends each clip within a configurable tolerance (default ±2.0 s) so every cut/transition lands on a strong beat. **Detect beats & preview cuts** shows the detected BPM, beat-snapped cut timestamps and per-clip duration shifts before rendering; the export reuses the same beat grid for `xfade` transitions and stores the plan in the export manifest.
   - Fade in / fade out and merged-compilation transitions: hard cut, fade, dissolve, wipe left/right, slide up, zoom in and pixelize.
   - Burned-in `.ass` subtitles using custom fonts dropped into `backend/fonts/`, or clean video with a separate subtitle file.
   - Downloadable **`.srt`** (plain subtitles) and **`.ass`** (custom font + word-highlight animations) files, clip-timed or shifted to the merged compilation timeline. Subtitle files can be downloaded directly from the **Caption Editor** (`.SRT` / `.ASS` buttons), from the **Export** dialog for the included clips, from each export history entry (sidecars written next to each rendered video), or via `POST /api/projects/{id}/subtitles`.
@@ -216,31 +219,32 @@ The response reports `ffmpeg.available`, `encoders.libx264`, `encoders.h264_nven
 
 The editor has three columns:
 
-- **Clips (left)** — detection settings (collapsible) with **Re-detect highlights**, plus the clip cards. Each card can be included/excluded, renamed, trimmed with `START` / `END` time inputs (`mm:ss.t`), deleted, or selected as the active clip. **Add clip** creates a custom clip in the next free gap (starting at the playhead when possible, up to 5 seconds).
+- **Clips (left)** — detection settings (collapsible) with **Re-detect highlights**, plus the clip cards. Each card can be included/excluded, renamed, trimmed with `START` / `END` time inputs (`mm:ss.t`), deleted, or selected as the active clip. Use the **Up / Down** arrow buttons or drag the grip handle to **reorder** clips — the list order is the order used for merged compilation, beat-synced cuts and subtitle sidecars, and is saved to the project. **Add clip** creates a custom clip in the next free gap (starting at the playhead when possible, up to 5 seconds).
 - **Preview + Timeline (center)**
   - Analyze-first YouTube projects show an **Analyze-first mode** banner with a `sections saved` counter and preview through the embedded YouTube iframe player: custom play/pause, clip-start/clip-end jumps and seeking stay synced to the selected clip window. Local/uploaded projects preview the actual `<video>` file.
-  - Clip overlays show the clip name and time range; captions render live with active-word highlighting.
-  - Toggle **Original 16:9** / **Vertical 9:16** and **Crop** / **Blur fill** directly above the preview to see the export framing; these settings are shared with the export dialog.
+  - Clip overlays show the clip name and time range; captions render live with active-word highlighting using the exact exported font, colors, margins and background box.
+  - Toggle **Original 16:9** / **Vertical 9:16** and **Blurred Background (Recommended)** / **Center Crop** directly above the preview. In blurred mode a framing bar appears with **Foreground scale / zoom** (50–150%), **Y offset**, **Background blur** and **Darken BG** sliders that update the live 9:16 preview (blurred/darkened background layer + scaled, offset foreground) immediately; these settings are shared with the export dialog.
   - Transport controls: jump to clip start, play/pause (also `Space` when not typing), jump to clip end, and *Start here* / *End here* to trim the selected clip to the current playhead.
   - **wavesurfer.js timeline**: click anywhere to seek, switch **Focus clip** (zoomed around the selected clip) or **Full video**, and drag the highlighted clip's edges to trim it. Overlapping or too-short trims are rejected with a message.
 - **Captions / Style (right)**
-  - **Captions**: transcribe the included clips or just the selected clip; choose Whisper model, language and VAD. Whisper runs only on the selected clip/section windows (using the downloaded section, or the analysis audio window when no full section is saved yet) — never the whole multi-hour video. Edit caption line text and start/end times; add or delete lines; **Save changes** validates overlaps and persists via the API; trash icon deletes the clip's captions. Timecodes in the editor are relative to the clip start. The **.SRT** and **.ASS** buttons download subtitles for the selected clip right from the Caption Editor (`.ass` uses the current custom font + word-highlight animation style).
-  - **Style**: font family (system + custom fonts), font size, text/highlight/outline colors, outline thickness, shadow, position (top/center/bottom), bold, uppercase, words per caption, margin; live sample; changes update the preview immediately and persist locally in your browser.
+  - **Captions**: transcribe the included clips or just the selected clip; choose Whisper model (`Tiny`, `Base`, `Small` default, `Medium`, `Large v3 Turbo`), language (**Indonesian (`id`) — default**, auto-detect, English, …), voice activity detection, and an optional **Context / Vocabulary Prompt** (`initial_prompt`) for names, jargon and regional terms. Whisper runs only on the selected clip/section windows (using the downloaded section, or the analysis audio window when no full section is saved yet) — never the whole multi-hour video. Edit caption line text and start/end times; add or delete lines; **Save changes** validates overlaps and persists via the API; trash icon deletes the clip's captions. Timecodes in the editor are relative to the clip start. The **.SRT** and **.ASS** buttons download subtitles for the selected clip right from the Caption Editor (`.ass` uses the current custom font + word-highlight animation style).
+  - **Style**: font family (system + custom fonts), font size, bold, italic, uppercase, text / active-highlight / outline / background colors, background box (`BorderStyle=3`), outline thickness, drop shadow, position (bottom / center / top), words per caption (2–5), **Margin L / Margin R / Margin V** sliders; live sample; changes update the video caption overlay immediately and persist locally in your browser. If you upgraded from an older build, pick **Indonesian (id)** and **Small** once in the Captions tab — previously saved browser settings take precedence over the new defaults.
 
-### Export
+### Export / Compile Selected Clips
 
-Click **Export** in the header:
+Click **Export** in the header (individual or merged export), or **Compile Selected Clips** to jump straight into the merged compilation panel with the checked clips in their current order:
 
-- **Included clips** list (captions badge per clip) and total source time.
+- **Included clips** list in compilation/reorder order (captions badge per clip) and total source time; check/uncheck clips in the Clips panel, preview/trim/extend them in the editor, then return to compile. The selection order is preserved end-to-end (preview list, transitions, beat-sync plan, merged subtitles and the saved manifest).
 - For analyze-first YouTube projects, starting an export with included clips that have no saved section first shows a **download phase** ("Downloading only the selected clip ranges"): only the missing clip ranges are fetched with `yt-dlp --download-sections` + `--force-keyframes-at-cuts` and an explicit `--ffmpeg-location`; clips whose saved section already covers their range are skipped. Then rendering continues automatically.
-- **Output mode**: `Individual clips` (one MP4 per clip) or `Merged compilation` (single MP4 with transitions).
-- **Frame**: `Original` (source dimensions) or `Vertical 9:16` (1080×1920) with `Center crop` or `Blurred background`.
+- **Output mode**: `Individual clips` (one MP4 per clip) or `Merged compilation` / **Compile Selected Clips** (single MP4 stitching the checked clips in order with transitions).
+- **Frame**: `Original` (source dimensions) or `Vertical 9:16` (1080×1920) with `Center crop` or `Blurred background`. Blurred mode exposes **Foreground scale / zoom** (50–150%, default 100% = fit-width), **Foreground Y offset**, **Background blur strength** and **Darken background** — shared with the live preview in the editor.
 - **Fades**: fade in / fade out and fade duration (applied to every clip in individual mode, or to the start/end of the compilation in merged mode).
+- **Background music & beat sync** (merged mode): upload an `.mp3` / `.wav` / `.m4a` file or point to a local file; the track is analyzed automatically to show its detected **BPM**. Set **Mix background music**, **Original audio** volume (0–100%, default 100%), **Music volume** (0–100%, default 25%), **Music start offset** and **Auto music fade-out** + duration. Turn on **Auto Beat-Sync Cuts to Music**, choose the **Beat-snap tolerance** slider (±0.0–3.0 s, default ±2.0 s) and press **Detect beats & preview cuts** to see the detected BPM, analysis method, timeline length, total shift, **beat-snapped cut timestamps** and per-clip duration changes before rendering. Beat-sync requires the merged compilation mode and an audio track.
 - **Burn in captions**: toggles subtitle burn-in and shows the active style summary and palette; style is edited in the Style tab. Leave it off to export a clean video and deliver subtitles as separate files.
 - **Save separate .srt + .ass** (on by default): writes clip-timed `.srt` and `.ass` sidecar files next to each rendered MP4 (or shifted to the merged compilation timeline for merged exports).
 - **Subtitle downloads**: per-clip **.SRT** / **.ASS** buttons in the included-clips list, and **.SRT** / **.ASS** buttons that produce a merged-timeline file for all included clips with captions.
-- **Transition between clips** (merged mode only): none, fade, dissolve, wipe left, wipe right, slide up, zoom in, pixelize + transition duration (automatically shortened when a clip is too short for the requested overlap).
-- **Export history**: every rendered file with duration, resolution, size, mode, aspect, transition and timestamp, an **MP4** download button, **SRT** / **ASS** sidecar download buttons (when written), a delete button and an **Open folder** shortcut. Deleting an export also removes its sidecar files.
+- **Transition between clips** (merged mode only): none, fade, dissolve, wipe left, wipe right, slide up, zoom in, pixelize + transition duration (automatically shortened when a clip is too short for the requested overlap). With beat-sync enabled, transitions are placed on the beat-snapped cut timestamps.
+- **Export history**: every rendered file with duration, resolution, size, mode, aspect, framing, music/beat-sync badges and timestamp, an **MP4** download button, **SRT** / **ASS** sidecar download buttons (when written), a delete button and an **Open folder** shortcut. Deleting an export also removes its sidecar files. Each export is also recorded in the project manifest with the framing values (`vertical_scale`, `vertical_offset_y`, `blur_sigma`, `darken`), music mix settings and the full beat-sync plan (BPM, beat-snapped cuts and per-clip shifts).
 
 Exports are written to `backend/exports/<project_id>/`, and each rendered file is recorded in the project metadata so the export history survives restarts.
 
@@ -267,8 +271,8 @@ Runtime configuration lives in **`backend/config.json`** (created on first chang
 | `hardware_mode` | `"auto"` | `"auto"`, `"cpu"` or `"cuda"` |
 | `encoder_preset` | `"medium"` | `ultrafast`, `veryfast`, `fast`, `medium`, `slow`, `slower` (mapped to NVENC `p1`–`p7` on GPU) |
 | `encoder_quality` | `20` | CRF / CQ quality value (0–51, lower = better) |
-| `whisper_model` | `"base"` | Default Whisper model (`tiny`, `base`, `small`, `medium`, `large-v3`, `turbo`) |
-| `whisper_language` | `"auto"` | Default transcription language |
+| `whisper_model` | `"small"` | Default Whisper model (`tiny`, `base`, `small`, `medium`, `large-v3-turbo`, `large-v3`, `turbo`) |
+| `whisper_language` | `"id"` | Default transcription language (`"id"` = Indonesian, `"auto"` or any Whisper language code) |
 | `ffmpeg_path` / `ffprobe_path` / `ytdlp_path` | `""` | Explicit binary locations (empty = auto-detect) |
 
 Environment variables:
@@ -283,7 +287,7 @@ Default (source/browser) locations; packaged desktop builds use the same layout 
 
 | Path | Contents | Git |
 | --- | --- | --- |
-| `backend/workspace/<project_id>/` | Project metadata, downloaded/uploaded source, analysis audio, waveform, thumbnails, `sections/` (yt-dlp clip-range downloads), `subtitles/` (generated `.srt`/`.ass`) | ignored |
+| `backend/workspace/<project_id>/` | Project metadata, downloaded/uploaded source, analysis audio, waveform, thumbnails, `music/` (uploaded background tracks), `sections/` (yt-dlp clip-range downloads), `subtitles/` (generated `.srt`/`.ass`) | ignored |
 | `backend/exports/<project_id>/` | Rendered MP4s + `.srt`/`.ass` sidecars + export manifest | ignored |
 | `backend/models/` | Downloaded faster-whisper models | ignored |
 | `backend/fonts/` | Your custom caption fonts | ignored (except README/.gitkeep) |
@@ -304,10 +308,11 @@ Interactive documentation: `http://127.0.0.1:8000/docs` (OpenAPI JSON at `/opena
 | Jobs | `GET /api/jobs`, `GET /api/jobs/{job_id}`, `DELETE /api/jobs/{job_id}`, `GET /api/jobs/{job_id}/events` (SSE progress) |
 | Projects | `GET /api/projects`, `GET /api/projects/{id}`, `DELETE /api/projects/{id}`, `POST /api/projects/youtube/info`, `POST /api/projects/youtube` (analyze-first; returns a `youtube_analyze` job), `POST /api/projects/{id}/download-clips` (`{"clip_ids": [...] | null}`; downloads only those clip ranges), `POST /api/projects/local`, `POST /api/projects/upload` |
 | Project media | `GET|HEAD /api/projects/{id}/video` (HTTP Range / 206 streaming), `GET /api/projects/{id}/audio`, `GET /api/projects/{id}/thumbnail`, `GET /api/projects/{id}/waveform`, `GET /api/projects/{id}/export-dir` |
-| Clips | `GET /api/projects/{id}/clips`, `POST /api/projects/{id}/clips/detect`, `POST /api/projects/{id}/clips`, `PATCH /api/projects/{id}/clips/{clip_id}`, `DELETE /api/projects/{id}/clips/{clip_id}` |
-| Captions | `POST /api/projects/{id}/transcribe`, `GET /api/projects/{id}/captions`, `PUT /api/projects/{id}/clips/{clip_id}/captions`, `DELETE /api/projects/{id}/clips/{clip_id}/captions` |
+| Clips | `GET /api/projects/{id}/clips`, `POST /api/projects/{id}/clips/detect`, `POST /api/projects/{id}/clips`, `PATCH /api/projects/{id}/clips/{clip_id}`, `DELETE /api/projects/{id}/clips/{clip_id}`, `POST /api/projects/{id}/clips/reorder` (`{"clip_ids": [...]}`; sets compilation order) |
+| Captions | `POST /api/projects/{id}/transcribe` (accepts `model_size`, `language`, `use_vad`, `initial_prompt`), `GET /api/projects/{id}/captions`, `PUT /api/projects/{id}/clips/{clip_id}/captions`, `DELETE /api/projects/{id}/clips/{clip_id}/captions` |
+| Music & beat sync | `GET /api/projects/{id}/music`, `POST /api/projects/{id}/music/upload` (multipart `.mp3`/`.wav`/`.m4a`), `POST /api/projects/{id}/music/local` (`{"path": "..."}`), `DELETE /api/projects/{id}/music`, `GET|HEAD /api/projects/{id}/music/stream` (HTTP Range), `POST /api/projects/{id}/music/analyze` (BPM + beats), `POST /api/projects/{id}/music/beat-plan` (`clip_ids`, `transition`, `transition_duration`, `tolerance`, `music_start` → beat-snapped cut preview) |
 | Subtitles | `POST /api/projects/{id}/subtitles` (body: `format: "srt"|"ass"`, optional `clip_id` or `clip_ids`, `style`, `aspect`, `transition`, `transition_duration`) → `{filename, url, cues, ...}`, `GET /api/projects/{id}/subtitles/{filename}` |
-| Exports | `POST /api/projects/{id}/export` (supports `subtitles_sidecar`, default `true`), `GET /api/projects/{id}/exports`, `GET /api/exports/{id}/{filename}`, `DELETE /api/exports/{id}/{filename}` (also removes sidecars), `POST /api/projects/{id}/exports/open` |
+| Exports | `POST /api/projects/{id}/export` (supports `subtitles_sidecar`, `vertical_scale`, `vertical_offset_y`, `blur_sigma`, `darken`, `music_enabled`, `original_volume`, `music_volume`, `music_start`, `music_fade_out`, `music_fade_duration`, `beat_sync`, `beat_sync_tolerance`; default `true`), `GET /api/projects/{id}/exports`, `GET /api/exports/{id}/{filename}`, `DELETE /api/exports/{id}/{filename}` (also removes sidecars), `POST /api/projects/{id}/exports/open` |
 | Fonts | `GET /api/fonts`, `GET /api/fonts/custom` |
 
 Long-running operations (ingest, highlight detection, transcription, export) return `{ "project_id": ..., "job": ... }` immediately and report progress through the job endpoints. Caption timestamps are stored as absolute project times; the editor converts to/from clip-relative times.
@@ -344,7 +349,7 @@ Clipper_Aplication/
 │   ├── main.py                   App entrypoint, CORS, routers
 │   ├── config.py                 Config + env-overridable data paths
 │   ├── requirements.txt          Python dependencies
-│   ├── routers/                  HTTP endpoints (projects, clips, captions, exports, fonts, jobs, system)
+│   ├── routers/                  HTTP endpoints (projects, clips, captions, exports, music, fonts, jobs, system)
 │   ├── services/
 │   │   ├── ingest.py             Project ingestion pipelines
 │   │   ├── downloader.py         yt-dlp wrapper: URL normalization, metadata/heatmap, audio-only + section downloads
@@ -352,12 +357,14 @@ Clipper_Aplication/
 │   │   ├── hardware.py           Hardware detection, CUDA/NVENC resolution
 │   │   ├── detector.py           Audio spike + heatmap highlight detection
 │   │   ├── waveform.py           Peak extraction for the timeline
-│   │   ├── transcriber.py        faster-whisper word-level transcription (clip/section windows only)
-│   │   ├── subtitle_ass.py       SRT/ASS generation & chunking (clip-timed and merged-timeline shifts)
-│   │   ├── renderer.py           FFmpeg renderer (crop/blur, fades, xfade, burn-in, .srt/.ass sidecars)
+│   │   ├── transcriber.py        faster-whisper transcription: Indonesian defaults, speech cleanup, VAD, initial_prompt
+│   │   ├── subtitle_ass.py       SRT/ASS generation & chunking (full styling, margins, background box, merged-timeline shifts)
+│   │   ├── beat_sync.py          Music BPM/beat analysis (librosa) and beat-snapped cut planning
+│   │   ├── renderer.py           FFmpeg renderer (crop/blur framing, fades, xfade, music amix, burn-in, .srt/.ass sidecars)
 │   │   ├── fonts.py              Font discovery (system + backend/fonts)
 │   │   ├── projects.py           Project storage helpers
 │   │   └── jobs.py               Background job manager
+│   ├── bin/                      Optional local ffmpeg/ffprobe binaries (git-ignored)
 │   ├── fonts/                    Drop custom .ttf/.otf fonts here
 │   ├── workspace/                Runtime project data (git-ignored)
 │   ├── exports/                  Rendered clips (git-ignored)
@@ -393,6 +400,8 @@ Clipper_Aplication/
 - **Frontend loads but API calls fail** — make sure the backend is reachable at `http://127.0.0.1:8000/api/health`. When running the frontend from a different machine/browser, set `BACKEND_URL` and rebuild, and adjust CORS if needed.
 - **“Could not delete file” when deleting an export** — on Windows a file cannot be deleted while another program (or an active browser download) is still reading it. Wait for the download to finish/close the preview and try again.
 - **Trim inputs revert instead of saving** — clips must be at least 0.5 s long, stay inside the source duration and must not overlap another clip. The UI shows a warning explaining why the change was rejected.
+- **BPM / beat-sync is unavailable or errors** — beat detection uses `librosa` + `numpy` + `soundfile` from `backend/requirements.txt`; reinstall backend requirements if they are missing. **Auto Beat-Sync Cuts to Music** only works in **Compile Selected Clips** (merged) mode with background music added. Very short or silent tracks may yield no usable beats; add a rhythmic track or increase the beat-snap tolerance.
+- **Blurred background preview shows a flat gradient** — the preview background uses the project's generated thumbnail; projects without a thumbnail fall back to a gradient. Rendering always uses the actual video frames for the blurred background.
 - **`npm run build` uses the wrong workspace root** — `frontend/next.config.ts` pins `outputFileTracingRoot` to `frontend/` to avoid warnings from stray lockfiles in parent folders.
 
 ---
@@ -408,3 +417,4 @@ After setup, a quick end-to-end check:
 5. **Long YouTube analyze-first flow**: paste a multi-hour URL, click **Analyze & map moments** → the editor opens with mapped clips, an **Analyze-first mode** banner and the embedded YouTube preview playing/skipping within the selected clip; no `source.*` video file is created and only `audio.wav` + `waveform.json` are present in the workspace. Selecting/trimming clips and clicking **Export** downloads only those ranges (`sections/` appears, the `sections saved` counter increases) and renders them.
 6. Add a local video, wait for the editor, click **Detect highlights**, **Transcribe**, review **Captions**, tweak **Style**, then **Export** and download the MP4 from the history list.
 7. In **Captions** click **.SRT** / **.ASS** to download subtitles for the selected clip; in **Export** confirm **Save separate .srt + .ass** is on, export, and download the `.srt`/`.ass` sidecars from the export history (or the standalone subtitle buttons in the dialog). Turning **Burn in captions** off still produces the separate subtitle files.
+8. **Indonesian captions, styling, blurred 9:16 and beat-synced compilation**: in **Captions** keep language `Indonesian (id)` and model `Small`, optionally fill **Context / Vocabulary Prompt**, and click **Transcribe** → Indonesian transcript with tight word timings. In **Style** change bold/italic/background box/margins/colors and confirm the video caption overlay updates live. In the preview pick **Vertical 9:16 → Blurred Background**, drag **Foreground scale / zoom**, **Y offset**, **Background blur** and **Darken BG**. Reorder clips with the arrow buttons or drag-and-drop, click **Compile Selected Clips**, add `.mp3`/`.wav`/`.m4a` background music (BPM appears automatically), adjust original/music volumes + start offset + auto fade-out, enable **Auto Beat-Sync Cuts to Music** and click **Detect beats & preview cuts** (BPM and beat-snapped cut timestamps shown), then compile and confirm a 1080×1920 MP4 with mixed audio, transitions on the beat times and manifest metadata (framing, music, beat plan) in the export history.

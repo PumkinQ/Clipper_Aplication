@@ -247,6 +247,19 @@ def clip_media_path(project: dict[str, Any], clip: dict[str, Any]) -> dict[str, 
     }
 
 
+def clip_source_bounds(project: dict[str, Any], clip: dict[str, Any]) -> tuple[float, float]:
+    """Available source-timeline range a clip may be extended into."""
+    clip_start = float(clip.get("start", 0.0))
+    clip_end = float(clip.get("end", clip_start))
+    duration = float(project.get("duration") or 0)
+    if video_path_for(project) is not None:
+        return 0.0, duration if duration > 0 else clip_end
+    section = clip_media_path(project, clip)
+    if section is not None:
+        return float(section.get("source_start", 0.0)), float(section.get("source_end", clip_end))
+    return clip_start, clip_end
+
+
 def analysis_audio_path(project: dict[str, Any]) -> Path | None:
     directory = existing_project_dir(project["id"])
     if not directory:
@@ -254,6 +267,30 @@ def analysis_audio_path(project: dict[str, Any]) -> Path | None:
     name = project.get("analysis_audio") or "audio.wav"
     candidate = directory / name
     return candidate if candidate.is_file() else None
+
+
+def music_path_for(project: dict[str, Any]) -> Path | None:
+    """Resolve the project's background music (uploaded workspace copy or local path)."""
+    meta = project.get("music")
+    if not isinstance(meta, dict):
+        return None
+    directory = existing_project_dir(project.get("id", ""))
+    rel = meta.get("file")
+    if directory is not None and rel and isinstance(rel, str):
+        try:
+            root = directory.resolve()
+            candidate = (root / rel).resolve()
+            candidate.relative_to(root)
+            if candidate.is_file():
+                return candidate
+        except (OSError, ValueError):
+            pass
+    raw_path = meta.get("path")
+    if raw_path and isinstance(raw_path, str):
+        candidate = Path(raw_path)
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def thumbnail_path(project: dict[str, Any]) -> Path | None:

@@ -18,6 +18,7 @@ from services.projects import (
     clip_media_path,
     export_dir,
     load_project,
+    music_path_for,
     mutate_project,
     project_dir,
     video_path_for,
@@ -93,6 +94,24 @@ def start_export(project_id: str, request: ExportRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Project is not ready yet.")
     if not (project.get("clips") or []):
         raise HTTPException(status_code=400, detail="No clips available. Detect or add clips first.")
+    if request.beat_sync:
+        if not request.music_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="Enable background music before using beat-synced cuts.",
+            )
+        if request.mode != "merged":
+            raise HTTPException(
+                status_code=400,
+                detail="Beat-synced cuts require merged compilation mode.",
+            )
+    if request.music_enabled or request.beat_sync:
+        has_music = bool(request.music_path) or music_path_for(project) is not None
+        if not has_music:
+            raise HTTPException(
+                status_code=400,
+                detail="Background music is enabled but no music file is set. Upload or pick a local .mp3/.wav/.m4a first.",
+            )
     full_source = video_path_for(project)
     if full_source is None:
         clips = project.get("clips") or []
@@ -284,7 +303,8 @@ def create_subtitle_file(project_id: str, payload: SubtitleRequest) -> dict[str,
             selected = [c for c in clips if c.get("selected", True)]
         if not selected:
             raise HTTPException(status_code=400, detail="No clips selected for merged subtitles.")
-        selected.sort(key=lambda c: (float(c["start"]), float(c["end"])))
+        # Keep the requested / project compilation order instead of sorting
+        # chronologically so subtitles match the reordered compilation.
         durations = [max(0.05, float(c["end"]) - float(c["start"])) for c in selected]
         if len(selected) == 1:
             offsets, total_duration = [0.0], durations[0]

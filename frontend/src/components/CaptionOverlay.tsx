@@ -43,6 +43,30 @@ export function outlineTextShadow(outlinePx: number, outlineColor: string, shado
   return shadows.join(", ") || "none";
 }
 
+/** Compute the CSS placement for a caption block using explicit ASS margins. */
+export function captionPositionStyle(
+  style: CaptionStyle,
+  scale: number,
+  stageWidth: number,
+  stageHeight: number,
+): CSSProperties {
+  const fallbackHorizontal = stageWidth * 0.05;
+  const left = style.margin_l != null ? Math.max(0, style.margin_l) * scale : fallbackHorizontal;
+  const right = style.margin_r != null ? Math.max(0, style.margin_r) * scale : fallbackHorizontal;
+  const vertical =
+    style.margin_v != null
+      ? Math.max(0, style.margin_v) * scale
+      : stageHeight * ((style.margin_pct ?? 10) / 100);
+  const shared: CSSProperties = { left, right };
+  if (style.position === "middle") {
+    return { ...shared, top: "50%", transform: "translateY(-50%)" };
+  }
+  if (style.position === "top") {
+    return { ...shared, top: vertical };
+  }
+  return { ...shared, bottom: vertical };
+}
+
 /** One caption line with the active word highlighted. Used by preview + style sample. */
 export function CaptionLine({
   words,
@@ -58,16 +82,25 @@ export function CaptionLine({
   const fontSize = Math.max(7, style.font_size * scale);
   const outlinePx = Math.max(0, style.outline * scale);
   const shadowPx = Math.max(0, style.shadow * scale);
-  const textShadow = outlineTextShadow(outlinePx, style.outline_color, shadowPx);
+  const isBox = style.background_box;
+  const textShadow = isBox
+    ? shadowPx > 0.2
+      ? `0 ${(shadowPx * 1.2).toFixed(2)}px ${(shadowPx * 2.2).toFixed(2)}px rgba(0,0,0,0.75)`
+      : "none"
+    : outlineTextShadow(outlinePx, style.outline_color, shadowPx);
   return (
     <div
       style={{
         fontFamily: `"${style.font_family}", "Arial Black", Impact, "Helvetica Neue", Arial, sans-serif`,
         fontSize: `${fontSize}px`,
         fontWeight: style.bold ? 800 : 500,
+        fontStyle: style.italic ? "italic" : "normal",
         lineHeight: 1.12,
         color: style.primary_color,
         textShadow,
+        backgroundColor: isBox ? style.background_color : undefined,
+        padding: isBox ? `${Math.max(2, fontSize * 0.12).toFixed(2)}px ${Math.max(4, fontSize * 0.26).toFixed(2)}px` : undefined,
+        borderRadius: isBox ? `${Math.max(1, fontSize * 0.06).toFixed(2)}px` : undefined,
         letterSpacing: "0.01em",
         textAlign: "center",
         whiteSpace: "normal",
@@ -98,6 +131,7 @@ export function CaptionOverlay({
   clipStart,
   clipEnd,
   style,
+  outWidth,
   outHeight,
   stageHeight,
 }: {
@@ -106,6 +140,7 @@ export function CaptionOverlay({
   clipStart: number;
   clipEnd: number;
   style: CaptionStyle;
+  outWidth: number;
   outHeight: number;
   stageHeight: number;
 }) {
@@ -121,19 +156,12 @@ export function CaptionOverlay({
   const chunk = chunks[chunkIndex];
   const wordIndex = activeWordIndex(chunk, relativeTime);
   const scale = stageHeight / outHeight;
-
-  let positionStyle: CSSProperties;
-  if (style.position === "middle") {
-    positionStyle = { top: "50%", transform: "translateY(-50%)" };
-  } else if (style.position === "top") {
-    positionStyle = { top: `${style.margin_pct}%` };
-  } else {
-    positionStyle = { bottom: `${style.margin_pct}%` };
-  }
+  const stageWidth = (outWidth > 0 ? outWidth : outHeight * (16 / 9)) * scale;
+  const positionStyle = captionPositionStyle(style, scale, stageWidth, stageHeight);
 
   return (
     <div
-      className="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-[5%]"
+      className="pointer-events-none absolute z-20 flex justify-center"
       style={positionStyle}
     >
       <CaptionLine

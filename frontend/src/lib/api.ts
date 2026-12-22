@@ -3,6 +3,7 @@
 
 import type {
   AppConfig,
+  BeatPlanResponse,
   CaptionDoc,
   CaptionSegment,
   Clip,
@@ -16,11 +17,14 @@ import type {
   HardwarePayload,
   Job,
   JobAccepted,
+  MusicAnalysis,
   Project,
+  ProjectMusicEntry,
   ProjectSummary,
   SubtitleRequestPayload,
   SubtitleResponse,
   TranscribeRequest,
+  TransitionName,
   WaveformResponse,
   YoutubeInfo,
 } from "./types";
@@ -329,6 +333,81 @@ export function deleteClip(projectId: string, clipId: string): Promise<{ clips: 
   return request(`/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}`, {
     method: "DELETE",
   });
+}
+
+export function reorderClips(projectId: string, clipIds: string[]): Promise<{ clips: Clip[] }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/clips/reorder`, {
+    method: "POST",
+    body: JSON.stringify({ clip_ids: clipIds }),
+  });
+}
+
+// ----------------------------------------------------------------- music + beat sync
+export function getProjectMusic(
+  projectId: string,
+): Promise<{ project_id: string; music: ProjectMusicEntry | null }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/music`);
+}
+
+export function uploadProjectMusic(
+  projectId: string,
+  file: File,
+): Promise<{ project_id: string; music: ProjectMusicEntry | null }> {
+  const form = new FormData();
+  form.append("file", file);
+  return request(`/api/projects/${encodeURIComponent(projectId)}/music/upload`, {
+    method: "POST",
+    body: form,
+    timeoutMs: 120_000,
+  });
+}
+
+export function setLocalProjectMusic(
+  projectId: string,
+  path: string,
+): Promise<{ project_id: string; music: ProjectMusicEntry | null }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/music/local`, {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
+export function analyzeProjectMusic(
+  projectId: string,
+): Promise<{ project_id: string; analysis: MusicAnalysis; music: ProjectMusicEntry | null }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/music/analyze`, {
+    method: "POST",
+    body: JSON.stringify({}),
+    timeoutMs: 120_000,
+  });
+}
+
+export function deleteProjectMusic(
+  projectId: string,
+): Promise<{ project_id: string; removed: boolean; music: null }> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/music`, {
+    method: "DELETE",
+  });
+}
+
+export function getBeatPlan(
+  projectId: string,
+  payload: {
+    clip_ids?: string[] | null;
+    transition?: TransitionName;
+    transition_duration?: number;
+    tolerance?: number;
+    music_start?: number;
+  },
+): Promise<BeatPlanResponse> {
+  return request<BeatPlanResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/music/beat-plan`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 120_000,
+    },
+  );
 }
 
 // ----------------------------------------------------------------- captions

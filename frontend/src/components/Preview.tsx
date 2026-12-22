@@ -23,7 +23,7 @@ import type {
 } from "@/lib/types";
 import { CaptionOverlay } from "./CaptionOverlay";
 import { Timeline } from "./Timeline";
-import { SegmentedControl, Spinner } from "./ui";
+import { SegmentedControl, Slider, Spinner, Toggle } from "./ui";
 
 const MIN_CLIP_LENGTH = 0.5;
 
@@ -143,8 +143,16 @@ export interface PreviewProps {
   showCaptions: boolean;
   aspect: AspectRatio;
   verticalFill: VerticalFill;
+  verticalScale: number;
+  verticalOffsetY: number;
+  blurSigma: number;
+  darken: boolean;
   onAspectChange: (aspect: AspectRatio) => void;
   onVerticalFillChange: (fill: VerticalFill) => void;
+  onVerticalScaleChange: (value: number) => void;
+  onVerticalOffsetYChange: (value: number) => void;
+  onBlurSigmaChange: (value: number) => void;
+  onDarkenChange: (value: boolean) => void;
   currentTime: number;
   playing: boolean;
   onTimeChange: (time: number) => void;
@@ -173,8 +181,16 @@ export function Preview({
   showCaptions,
   aspect,
   verticalFill,
+  verticalScale,
+  verticalOffsetY,
+  blurSigma,
+  darken,
   onAspectChange,
   onVerticalFillChange,
+  onVerticalScaleChange,
+  onVerticalOffsetYChange,
+  onBlurSigmaChange,
+  onDarkenChange,
   currentTime,
   playing,
   onTimeChange,
@@ -519,6 +535,12 @@ export function Preview({
 
   const vertical = aspect === "vertical";
   const blurred = vertical && verticalFill === "blur";
+  const foregroundTransform = blurred
+    ? `translateY(${verticalOffsetY}%) scale(${Math.max(0.5, verticalScale / 100)})`
+    : undefined;
+  const backgroundFilter = blurred
+    ? `blur(${Math.max(0, blurSigma * 0.55).toFixed(1)}px) brightness(${darken ? 0.55 : 0.9}) saturate(1.25)`
+    : undefined;
 
   return (
     <>
@@ -543,10 +565,10 @@ export function Preview({
                   label: (
                     <>
                       <Monitor className="h-3 w-3" />
-                      Original {ratioLabel(srcW, srcH)}
+                      Original ({ratioLabel(srcW, srcH)})
                     </>
                   ),
-                  title: "Keep the source aspect ratio",
+                  title: "Keep the source aspect ratio (Original 16:9)",
                 },
                 {
                   value: "vertical",
@@ -566,8 +588,12 @@ export function Preview({
                 value={verticalFill}
                 onChange={onVerticalFillChange}
                 options={[
-                  { value: "crop", label: "Crop", title: "Center-crop the video to fill 9:16" },
-                  { value: "blur", label: "Blur fill", title: "Keep the full frame with a blurred background" },
+                  {
+                    value: "blur",
+                    label: "Blurred Background (Recommended)",
+                    title: "Keep the full frame over an adjustable blurred 9:16 background",
+                  },
+                  { value: "crop", label: "Center Crop", title: "Center-crop the video to fill 9:16" },
                 ]}
               />
             )}
@@ -595,12 +621,13 @@ export function Preview({
                     src={thumbnail}
                     alt=""
                     aria-hidden
-                    className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover blur-2xl brightness-[0.55] saturate-125"
+                    className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover"
+                    style={{ filter: backgroundFilter }}
                   />
                 ) : (
                   <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-ink-700 via-ink-900 to-black" />
                 )}
-                <div className="pointer-events-none absolute inset-0 bg-black/25" />
+                {darken && <div className="pointer-events-none absolute inset-0 bg-black/25" />}
               </>
             )}
 
@@ -627,7 +654,9 @@ export function Preview({
                               (srcW / Math.max(1, srcH)) / (outW / Math.max(1, outH)) * 100,
                             )}%`,
                           }
-                        : undefined
+                        : blurred
+                          ? { transform: foregroundTransform, transformOrigin: "center center" }
+                          : undefined
                     }
                     aria-label="YouTube clip preview"
                   />
@@ -667,6 +696,11 @@ export function Preview({
                       : "object-contain",
                     blurred && "drop-shadow-[0_12px_50px_rgba(0,0,0,0.65)]",
                   )}
+                  style={
+                    blurred
+                      ? { transform: foregroundTransform, transformOrigin: "center center" }
+                      : undefined
+                  }
                   onLoadedMetadata={(event) => {
                     const video = event.currentTarget;
                     const target = clamp(
@@ -729,6 +763,7 @@ export function Preview({
                 clipStart={clipStart}
                 clipEnd={clipEnd}
                 style={captionStyle}
+                outWidth={outW}
                 outHeight={outH}
                 stageHeight={measured ? stageH : 360}
               />
@@ -744,6 +779,52 @@ export function Preview({
             )}
           </div>
         </div>
+
+        {/* live 9:16 blurred-background framing controls */}
+        {blurred && (
+          <div className="flex shrink-0 flex-wrap items-end gap-x-4 gap-y-2 border-t border-white/5 bg-black/20 px-3.5 py-2.5">
+            <div className="min-w-[140px] flex-1">
+              <Slider
+                label="Foreground scale / zoom"
+                min={50}
+                max={150}
+                step={1}
+                value={verticalScale}
+                display={`${verticalScale}%`}
+                onChange={(value) => onVerticalScaleChange(Math.round(value))}
+              />
+            </div>
+            <div className="min-w-[140px] flex-1">
+              <Slider
+                label="Y offset"
+                min={-50}
+                max={50}
+                step={1}
+                value={verticalOffsetY}
+                display={`${verticalOffsetY > 0 ? "+" : ""}${verticalOffsetY}%`}
+                onChange={(value) => onVerticalOffsetYChange(Math.round(value))}
+              />
+            </div>
+            <div className="min-w-[140px] flex-1">
+              <Slider
+                label="Background blur"
+                min={0}
+                max={100}
+                step={1}
+                value={blurSigma}
+                display={`σ ${Math.round(blurSigma)}`}
+                onChange={(value) => onBlurSigmaChange(Math.round(value))}
+              />
+            </div>
+            <div className="pb-0.5">
+              <Toggle
+                checked={darken}
+                onChange={onDarkenChange}
+                label="Darken BG"
+              />
+            </div>
+          </div>
+        )}
 
         {/* transport + trim */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-white/5 px-3.5 py-2.5">

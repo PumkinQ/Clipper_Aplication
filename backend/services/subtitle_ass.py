@@ -35,9 +35,17 @@ class CaptionStyle(BaseModel):
     shadow: float = Field(default=2.0, ge=0, le=24)
     position: Literal["bottom", "middle", "top"] = "bottom"
     bold: bool = True
+    italic: bool = False
     uppercase: bool = False
     words_per_caption: int = Field(default=4, ge=1, le=8)
     margin_pct: float = Field(default=10.0, ge=0, le=45)
+    # Explicit ASS margins in output pixels. When omitted, the legacy percentage
+    # margins are used so older saved styles keep working.
+    margin_l: int | None = Field(default=None, ge=0, le=2000)
+    margin_r: int | None = Field(default=None, ge=0, le=2000)
+    margin_v: int | None = Field(default=None, ge=0, le=2000)
+    background_color: str = "#000000"
+    background_box: bool = False
 
 
 def normalize_hex(value: str, fallback: str = "#FFFFFF") -> str:
@@ -142,7 +150,7 @@ def _chunk_words(
     max_words: int,
 ) -> list[list[tuple[float, float, str]]]:
     """Split a segment's words into short caption chunks."""
-    max_chars = max(14, max_words * 9)
+    max_chars = max(14, max_words * 10)
     chunks: list[list[tuple[float, float, str]]] = []
     current: list[tuple[float, float, str]] = []
     current_chars = 0
@@ -181,11 +189,30 @@ def generate_ass(
     font = font.replace("'", "")
     primary = hex_to_ass_bgr(style.primary_color, "#FFFFFF")
     highlight = hex_to_ass_bgr(style.highlight_color, "#FFD400")
-    outline = hex_to_ass_bgr(style.outline_color, "#000000")
+    outline_color_ass = hex_to_ass_bgr(style.outline_color, "#000000")
+    background = hex_to_ass_bgr(style.background_color, "#000000")
     alignment = ALIGNMENT_BY_POSITION.get(style.position, 2)
-    margin_h = int(round(width * 0.05))
-    margin_v = int(round(height * (style.margin_pct / 100.0))) if alignment != 5 else 0
+    margin_l = int(style.margin_l) if style.margin_l is not None else int(round(width * 0.05))
+    margin_r = int(style.margin_r) if style.margin_r is not None else int(round(width * 0.05))
+    if style.margin_v is not None:
+        margin_v = int(style.margin_v) if alignment != 5 else 0
+    else:
+        margin_v = int(round(height * (style.margin_pct / 100.0))) if alignment != 5 else 0
     bold = -1 if style.bold else 0
+    italic = -1 if style.italic else 0
+    # Background box mode (ASS BorderStyle=3) paints an opaque box behind the
+    # text using the requested background colour; normal mode keeps an outline
+    # and uses the background colour for the drop shadow/backdrop.
+    if style.background_box:
+        border_style = 3
+        style_outline = background
+        outline_thickness = max(1.0, float(style.outline))
+        back_colour = f"&H00{background}"
+    else:
+        border_style = 1
+        style_outline = outline_color_ass
+        outline_thickness = float(style.outline)
+        back_colour = f"&H80{background}"
 
     lines: list[str] = [
         "[Script Info]",
@@ -201,18 +228,22 @@ def generate_ass(
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         (
-            "Style: Default,{font},{size},&H00{p},&H00{s},&H00{o},&H80000000,{bold},0,0,0,100,100,0,0,1,{ol},{sh},{align},{mh},{mh},{mv},1"
+            "Style: Default,{font},{size},&H00{p},&H00{s},&H00{o},{back},{bold},{italic},0,0,100,100,0,0,{bs},{ol},{sh},{align},{ml},{mr},{mv},1"
         ).format(
             font=font,
             size=int(style.font_size),
             p=primary,
             s=primary,
-            o=outline,
+            o=style_outline,
+            back=back_colour,
             bold=bold,
-            ol=f"{float(style.outline):.2f}",
+            italic=italic,
+            bs=border_style,
+            ol=f"{outline_thickness:.2f}",
             sh=f"{float(style.shadow):.2f}",
             align=alignment,
-            mh=margin_h,
+            ml=margin_l,
+            mr=margin_r,
             mv=margin_v,
         ),
         "",
