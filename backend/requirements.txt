@@ -1,0 +1,17 @@
+# Clipper_Aplication backend dependencies (Python 3.10+)
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+python-multipart>=0.0.9
+pydantic>=2.6.0
+
+# YouTube / livestream VOD downloading
+yt-dlp>=2024.4.9
+
+# Audio highlight analysis
+numpy>=1.26.0
+scipy>=1.11.0
+soundfile>=0.12.1
+librosa>=0.10.1
+
+# Word-level auto captions (faster-whisper / CTranslate2)
+faster-whisper>=1.0.3
