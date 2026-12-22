@@ -323,6 +323,16 @@ export function detectHighlights(
   });
 }
 
+export function redetectHighlights(
+  projectId: string,
+  params: DetectionParams,
+): Promise<JobAccepted> {
+  return request<JobAccepted>(`/api/projects/${encodeURIComponent(projectId)}/clips/re-detect`, {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
 export function saveClips(
   projectId: string,
   clips: Clip[],

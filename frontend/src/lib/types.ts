@@ -95,13 +95,21 @@ export interface Clip {
   label: string;
 }
 
+export type DetectionSection = "full" | "front" | "middle" | "back" | "custom";
+export type DetectionPriority = "hype" | "earliest" | "middle" | "latest" | "evenly";
+
 export interface DetectionParams {
   sensitivity: number;
   pre_pad: number;
   post_pad: number;
   min_duration: number;
   min_gap: number;
-  max_clips: number;
+  /** 1–100 clips, or "all" (0) to keep every peak above the sensitivity threshold. */
+  max_clips: number | "all";
+  section: DetectionSection;
+  custom_start: number | null;
+  custom_end: number | null;
+  priority: DetectionPriority;
   use_heatmap: boolean;
   heatmap_weight: number;
 }
@@ -474,6 +482,8 @@ export interface DetectionResult {
   heatmap_used: boolean;
   heatmap_cells: number;
   duration: number;
+  section_start?: number;
+  section_end?: number;
   params: DetectionParams;
 }
 

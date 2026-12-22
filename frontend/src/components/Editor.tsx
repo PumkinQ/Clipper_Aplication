@@ -34,8 +34,10 @@ import {
   listExports,
   openExportFolder,
   patchClip,
+  redetectHighlights,
   reorderClips,
   requestSubtitles,
+  saveClips,
   setLocalProjectMusic,
   startExport,
   startTranscription,
@@ -602,6 +604,54 @@ export function Editor({ projectId }: { projectId: string }) {
     [project, push],
   );
 
+  const handleBulkSelect = useCallback(
+    async (mode: "all" | "none" | "top", topN = 10) => {
+      if (!project) return;
+      if (detectingRef.current || transcribingRef.current || exportRunningRef.current) {
+        push("warning", "Wait for the running job to finish before changing clip selection.");
+        return;
+      }
+      const current = project.clips;
+      if (current.length === 0) return;
+      let keep: Set<string>;
+      let message: string;
+      if (mode === "all") {
+        keep = new Set(current.map((clip) => clip.id));
+        message = `Included all ${current.length} clip${current.length === 1 ? "" : "s"}.`;
+      } else if (mode === "none") {
+        keep = new Set();
+        message = "Excluded all clips.";
+      } else {
+        const limit = Math.max(1, Math.min(current.length, Math.round(topN) || 1));
+        const ranked = [...current].sort(
+          (a, b) => (b.score || 0) - (a.score || 0) || a.start - b.start,
+        );
+        keep = new Set(ranked.slice(0, limit).map((clip) => clip.id));
+        message = `Kept the top ${limit} clip${limit === 1 ? "" : "s"} by hype score.`;
+      }
+      if (current.every((clip) => clip.selected === keep.has(clip.id))) return;
+      const previous = current;
+      const next = current.map((clip) => ({ ...clip, selected: keep.has(clip.id) }));
+      setProject((prev) => (prev ? { ...prev, clips: next } : prev));
+      try {
+        const res = await saveClips(project.id, next);
+        if (!mountedRef.current) return;
+        setProject((prev) =>
+          prev
+            ? { ...prev, clips: res.clips, captions: res.captions || prev.captions }
+            : prev,
+        );
+        push("success", message);
+      } catch (err) {
+        if (mountedRef.current) {
+          setProject((prev) => (prev ? { ...prev, clips: previous } : prev));
+        }
+        push("error", errorMessage(err));
+      }
+    },
+    [project, push],
+  );
+
   const handleDeleteClip = useCallback(
     async (clipId: string) => {
       if (!project) return;
@@ -779,7 +829,9 @@ export function Editor({ projectId }: { projectId: string }) {
       finished_at: null,
     });
     try {
-      const accepted = await detectHighlights(project.id, detectionParams);
+      const accepted = project.clips.length
+        ? await redetectHighlights(project.id, detectionParams)
+        : await detectHighlights(project.id, detectionParams);
       if (mountedRef.current) setDetectJob(accepted.job);
       const final = await waitForJob(
         accepted.job.id,
@@ -1364,6 +1416,7 @@ export function Editor({ projectId }: { projectId: string }) {
               canAddClip={canAddClip}
               adding={adding}
               onReorder={(clipIds) => void handleReorderClips(clipIds)}
+              onBulkSelect={(mode, topN) => void handleBulkSelect(mode, topN)}
               busy={detecting || transcribing || exportRunning}
               duration={project.duration || 0}
             />

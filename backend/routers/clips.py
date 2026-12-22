@@ -92,16 +92,26 @@ def list_clips(project_id: str) -> list[dict[str, Any]]:
     return project.get("clips") or []
 
 
-@router.post("/detect")
-def start_detection(project_id: str, params: DetectionParams) -> dict[str, Any]:
+def _queue_detection(project_id: str, params: DetectionParams, message: str) -> dict[str, Any]:
     _require(project_id)
     job = jobs.submit(
         "detect_highlights",
         project_id,
         lambda j: detect_job(project_id, params, j),
-        message="Queued highlight detection",
+        message=message,
     )
     return {"project_id": project_id, "job": job.to_dict()}
+
+
+@router.post("/detect")
+def start_detection(project_id: str, params: DetectionParams) -> dict[str, Any]:
+    return _queue_detection(project_id, params, "Queued highlight detection")
+
+
+@router.post("/re-detect")
+def redetect_highlights(project_id: str, params: DetectionParams) -> dict[str, Any]:
+    """Re-run highlight detection with updated params, replacing existing clips."""
+    return _queue_detection(project_id, params, "Queued highlight re-detection")
 
 
 def _normalize_clips(raw_clips: list[ClipModel], duration: float) -> list[dict[str, Any]]:

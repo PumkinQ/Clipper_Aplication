@@ -35,6 +35,10 @@ export const DEFAULT_DETECTION_PARAMS: DetectionParams = {
   min_duration: 15,
   min_gap: 5,
   max_clips: 10,
+  section: "full",
+  custom_start: null,
+  custom_end: null,
+  priority: "hype",
   use_heatmap: true,
   heatmap_weight: 0.5,
 };

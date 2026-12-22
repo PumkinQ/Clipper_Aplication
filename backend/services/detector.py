@@ -12,22 +12,61 @@ Algorithm overview
    inside hot replay regions get boosted, and hot heatmap maxima without an
    audio peak become extra candidates.
 6. Pad every peak (pre/post roll), merge overlapping/nearby windows, enforce a
-   minimum duration, rank by score and cap at ``max_clips``.
+   minimum duration and restrict everything to the chosen section (full video,
+   front/middle/back third or a custom time range).
+7. Rank within the section according to the chosen priority (most hype,
+   earliest, middle-focused, latest or evenly spread buckets) and cap at
+   ``max_clips`` (1-100, or ``"all"`` / ``0`` for every peak).
 """
 from __future__ import annotations
 
 import math
+import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from scipy.signal import find_peaks
 
 from services.waveform import read_mono_audio
 
 HOP_SEC = 0.25
 WIN_SEC = 1.0
+
+SectionName = Literal["full", "front", "middle", "back", "custom"]
+PriorityName = Literal["hype", "earliest", "middle", "latest", "evenly"]
+
+
+def _parse_seconds(value: Any) -> float | None:
+    """Accept numeric seconds or ``HH:MM:SS`` / ``MM:SS`` timestamp strings."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Timestamps must be seconds or HH:MM:SS / MM:SS strings")
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str):
+        text = value.strip().replace(",", ".")
+        if not text:
+            return None
+        if ":" not in text:
+            try:
+                seconds = float(text)
+            except ValueError as exc:
+                raise ValueError(f"Invalid timestamp: {value!r}") from exc
+        else:
+            parts = text.split(":")
+            if len(parts) > 3 or any(not re.fullmatch(r"\d+(\.\d+)?", part) for part in parts):
+                raise ValueError(f"Invalid timestamp: {value!r} (use HH:MM:SS or MM:SS)")
+            seconds = 0.0
+            for part in parts:
+                seconds = seconds * 60.0 + float(part)
+    else:
+        raise ValueError("Timestamps must be seconds or HH:MM:SS / MM:SS strings")
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("Timestamps must be non-negative")
+    return seconds
 
 
 class DetectionParams(BaseModel):
@@ -38,9 +77,148 @@ class DetectionParams(BaseModel):
     post_pad: float = Field(default=15, ge=0, le=120, description="Seconds kept after each peak")
     min_duration: float = Field(default=15, ge=2, le=600)
     min_gap: float = Field(default=5, ge=0, le=120, description="Clips closer than this are merged")
-    max_clips: int = Field(default=10, ge=1, le=50)
+    max_clips: int | Literal["all"] = Field(
+        default=10,
+        description="1-100 clips; 'all' (or 0) keeps every peak above the sensitivity threshold",
+    )
+    section: SectionName = Field(default="full", description="full, front, middle, back or custom")
+    custom_start: float | None = Field(default=None, ge=0, description="Custom range start in seconds")
+    custom_end: float | None = Field(default=None, ge=0, description="Custom range end in seconds")
+    priority: PriorityName = Field(default="hype", description="hype, earliest, middle, latest or evenly")
     use_heatmap: bool = True
     heatmap_weight: float = Field(default=0.5, ge=0, le=1)
+
+    @field_validator("max_clips", mode="before")
+    @classmethod
+    def _normalize_max_clips(cls, value: Any) -> int | str:
+        if value is None:
+            return 10
+        if isinstance(value, bool):
+            raise ValueError("max_clips must be an integer 1-100 or 'all'")
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"", "all", "unlimited", "*", "every"}:
+                return "all"
+            try:
+                value = int(text)
+            except ValueError as exc:
+                raise ValueError("max_clips must be an integer 1-100 or 'all'") from exc
+        if isinstance(value, float):
+            if not math.isfinite(value) or value != int(value):
+                raise ValueError("max_clips must be an integer 1-100 or 'all'")
+            value = int(value)
+        if isinstance(value, int):
+            if value == 0:
+                return "all"
+            if 1 <= value <= 100:
+                return value
+        raise ValueError("max_clips must be an integer 1-100 or 'all'")
+
+    @field_validator("custom_start", "custom_end", mode="before")
+    @classmethod
+    def _normalize_custom_times(cls, value: Any) -> float | None:
+        return _parse_seconds(value)
+
+    @field_validator("section", "priority", mode="before")
+    @classmethod
+    def _normalize_choice(cls, value: Any) -> str:
+        if isinstance(value, str):
+            text = value.strip().lower()
+            aliases = {
+                "beginning": "front",
+                "start": "front",
+                "front": "front",
+                "center": "middle",
+                "mid": "middle",
+                "middle": "middle",
+                "end": "back",
+                "back": "back",
+                "full": "full",
+                "all": "full",
+                "custom": "custom",
+                "custom_range": "custom",
+                "most_hype": "hype",
+                "highest": "hype",
+                "hype": "hype",
+                "earliest": "earliest",
+                "front_first": "earliest",
+                "latest": "latest",
+                "back_first": "latest",
+                "even": "evenly",
+                "evenly": "evenly",
+                "evenly_spread": "evenly",
+            }
+            if text in aliases:
+                return aliases[text]
+        return value
+
+
+def section_bounds(duration: float, params: DetectionParams) -> tuple[float, float]:
+    """Resolve the requested section into clamped ``(start, end)`` seconds."""
+    duration = max(0.0, float(duration))
+    if params.section == "front":
+        return 0.0, duration / 3.0
+    if params.section == "middle":
+        return duration / 3.0, duration * 2.0 / 3.0
+    if params.section == "back":
+        return duration * 2.0 / 3.0, duration
+    if params.section == "custom":
+        start = float(params.custom_start) if params.custom_start is not None else 0.0
+        end = float(params.custom_end) if params.custom_end is not None else duration
+        start = min(max(0.0, start), duration)
+        end = min(max(0.0, end), duration)
+        if end <= start:
+            raise ValueError("Custom range end must be after its start")
+        return start, end
+    return 0.0, duration
+
+
+def _select_candidates(
+    merged: list[dict[str, Any]],
+    params: DetectionParams,
+    bounds_start: float,
+    bounds_end: float,
+) -> list[dict[str, Any]]:
+    """Pick clips inside the section according to the chosen priority."""
+    if not merged:
+        return []
+    chronological = sorted(merged, key=lambda c: c["start"])
+    max_clips = params.max_clips
+    if max_clips == "all":
+        # "All" always keeps every peak above the sensitivity threshold.
+        return chronological
+    requested = int(max_clips)
+    priority = params.priority
+    if priority == "evenly":
+        span = max(1e-6, bounds_end - bounds_start)
+        buckets = max(1, requested)
+        best_per_bucket: dict[int, dict[str, Any]] = {}
+        for clip in chronological:
+            center = float(clip.get("center", (clip["start"] + clip["end"]) / 2.0))
+            index = int(math.floor((center - bounds_start) / span * buckets))
+            index = min(max(index, 0), buckets - 1)
+            current = best_per_bucket.get(index)
+            if current is None or (clip["score"], -clip["start"]) > (current["score"], -current["start"]):
+                best_per_bucket[index] = clip
+        return sorted(best_per_bucket.values(), key=lambda c: c["start"])
+
+    if priority == "earliest":
+        ranked = sorted(chronological, key=lambda c: (c["start"], -c["score"]))
+    elif priority == "latest":
+        ranked = sorted(chronological, key=lambda c: (-c["start"], -c["score"]))
+    elif priority == "middle":
+        section_mid = (bounds_start + bounds_end) / 2.0
+        ranked = sorted(
+            chronological,
+            key=lambda c: (
+                abs(float(c.get("center", (c["start"] + c["end"]) / 2.0)) - section_mid),
+                -c["score"],
+                c["start"],
+            ),
+        )
+    else:  # "hype"
+        ranked = sorted(chronological, key=lambda c: (-c["score"], c["start"]))
+    return sorted(ranked[:requested], key=lambda c: c["start"])
 
 
 # --------------------------------------------------------------------- envelopes
@@ -159,6 +337,10 @@ def detect_highlights(
     times, activity, _db = audio_activity(samples, sr)
     sensitivity = float(params.sensitivity)
     z_threshold = 3.2 - 2.2 * (sensitivity / 100.0)  # 3.2 strict -> 1.0 loose
+    section_start, section_end = section_bounds(duration, params)
+    section_length = section_end - section_start
+    if section_length <= 0:
+        raise ValueError("The selected section is empty")
 
     peak_idx, props = find_peaks(
         activity,
@@ -171,11 +353,16 @@ def detect_highlights(
     max_raw = float(raw_scores.max()) if len(raw_scores) else 0.0
 
     def _window(center: float) -> tuple[float, float]:
-        return (max(0.0, center - params.pre_pad), min(duration, center + params.post_pad))
+        return (
+            max(section_start, center - params.pre_pad),
+            min(section_end, center + params.post_pad),
+        )
 
     candidates: list[dict[str, Any]] = []
     for idx, height in zip(peak_idx, heights):
         center = min(max(float(times[int(idx)]), 0.0), duration)
+        if center < section_start - 0.05 or center > section_end + 0.05:
+            continue
         start, end = _window(center)
         norm = float(np.clip((float(height) - z_threshold) / max_raw, 0.0, 1.0)) if max_raw > 0 else 0.5
         score = 0.35 + 0.65 * norm
@@ -205,7 +392,11 @@ def detect_highlights(
             distance=max(1, int(round(3.0 / HOP_SEC))),
             prominence=0.04,
         )
-        heat_peaks = [(float(heat_times[int(i)]), float(heat_smooth[int(i)])) for i in h_idx]
+        heat_peaks = [
+            (float(heat_times[int(i)]), float(heat_smooth[int(i)]))
+            for i in h_idx
+            if section_start - 0.05 <= float(heat_times[int(i)]) <= section_end + 0.05
+        ]
 
         # Fuse audio peaks with heat at their center.
         for cand in candidates:
@@ -266,7 +457,7 @@ def detect_highlights(
     merged = _merge(candidates, params.min_gap)
 
     # Enforce minimum duration by expanding around the window midpoint.
-    effective_min = min(params.min_duration, duration)
+    effective_min = min(params.min_duration, section_length, duration)
     for clip in merged:
         length = clip["end"] - clip["start"]
         if length < effective_min:
@@ -275,22 +466,20 @@ def detect_highlights(
             clip["end"] += deficit / 2.0
     merged = _merge(merged, 0.0)
 
-    # Clamp to the media bounds after expansion.
+    # Clamp to the chosen section bounds after expansion.
     for clip in merged:
-        clip["start"] = max(0.0, clip["start"])
-        clip["end"] = min(duration, clip["end"])
-        if clip["end"] - clip["start"] < effective_min and duration >= effective_min:
+        clip["start"] = max(section_start, clip["start"])
+        clip["end"] = min(section_end, clip["end"])
+        if clip["end"] - clip["start"] < effective_min and section_length >= effective_min:
             # Push back inside the bounds while keeping the requested length.
-            if clip["start"] <= 0.0:
-                clip["end"] = min(duration, effective_min)
-            elif clip["end"] >= duration:
-                clip["start"] = max(0.0, duration - effective_min)
+            if clip["start"] <= section_start:
+                clip["end"] = min(section_end, section_start + effective_min)
+            elif clip["end"] >= section_end:
+                clip["start"] = max(section_start, section_end - effective_min)
 
     merged = [c for c in merged if c["end"] - c["start"] > 0.5]
-    # Rank by score, cap, then present chronologically.
-    merged.sort(key=lambda c: (-c["score"], c["start"]))
-    merged = merged[: params.max_clips]
-    merged.sort(key=lambda c: c["start"])
+    # Pick clips by priority/section, then present chronologically.
+    merged = _select_candidates(merged, params, section_start, section_end)
 
     clips: list[dict[str, Any]] = []
     for item in merged:
@@ -324,6 +513,8 @@ def detect_highlights(
         "heatmap_used": heatmap_used,
         "heatmap_cells": len(heatmap or []),
         "duration": round(duration, 3),
+        "section_start": round(section_start, 3),
+        "section_end": round(section_end, 3),
         "params": params.model_dump(),
     }
 
