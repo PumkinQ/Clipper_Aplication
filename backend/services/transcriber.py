@@ -20,7 +20,13 @@ from config import MODELS_DIR, load_config
 from services.hardware import detect_hardware
 from services.jobs import Job, jobs
 from services.media import extract_analysis_audio
-from services.projects import mutate_project, now_iso, video_path_for
+from services.projects import (
+    analysis_audio_path,
+    clip_media_path,
+    mutate_project,
+    now_iso,
+    video_path_for,
+)
 
 WhisperModelSize = Literal["tiny", "base", "small", "medium", "large-v3", "turbo"]
 
@@ -291,9 +297,8 @@ def transcribe_project_clips(project_id: str, request: TranscribeRequest, job: J
     project = load_project(project_id)
     if project is None:
         raise FileNotFoundError("Project not found")
-    source = video_path_for(project)
-    if source is None:
-        raise FileNotFoundError("Source video is missing")
+    full_source = video_path_for(project)
+    audio_fallback = analysis_audio_path(project)
 
     clips = project.get("clips") or []
     requested_ids = request.clip_ids
@@ -337,10 +342,27 @@ def transcribe_project_clips(project_id: str, request: TranscribeRequest, job: J
             )
 
         _status("starting…")
+        # Transcribe only the clip window, using the lightest available media:
+        # downloaded section (exact clip), full source video, or the analysis WAV.
+        section = clip_media_path(project, clip)
+        if full_source is not None:
+            media_path = full_source
+            media_start, media_end = start, end
+        elif section is not None:
+            media_path = section["path"]
+            offset = float(section["offset"])
+            media_start, media_end = offset, offset + (end - start)
+        elif audio_fallback is not None:
+            media_path = audio_fallback
+            media_start, media_end = start, end
+        else:
+            raise FileNotFoundError(
+                "No media available for transcription. Download the selected clip sections first."
+            )
         result = transcribe_media(
-            source,
-            start,
-            end,
+            media_path,
+            media_start,
+            media_end,
             model_size=model_size,
             language=language,
             use_vad=request.use_vad,

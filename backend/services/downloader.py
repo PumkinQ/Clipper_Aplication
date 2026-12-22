@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
-from services.media import find_binary
+from services.media import MediaToolError, ffmpeg_location_dir, require_ffmpeg_dir
 
 ProgressCallback = Callable[[float, str], None]
 
@@ -69,8 +70,17 @@ def normalize_video_url(url: str) -> str:
     return canonical
 
 
-def _ydl_base_options() -> dict[str, Any]:
-    ffmpeg = find_binary("ffmpeg")
+def _ydl_base_options(*, require_ffmpeg: bool = True) -> dict[str, Any]:
+    """Base yt-dlp options with an explicit ``ffmpeg_location``.
+
+    Every download command needs FFmpeg (merging streams, cutting sections and
+    forcing keyframes at section boundaries), so a resolved FFmpeg directory is
+    passed explicitly instead of relying on yt-dlp's PATH lookup.
+    """
+    try:
+        ffmpeg_dir = require_ffmpeg_dir() if require_ffmpeg else ffmpeg_location_dir()
+    except MediaToolError as exc:
+        raise DownloadError(str(exc)) from exc
     options: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -82,9 +92,17 @@ def _ydl_base_options() -> dict[str, Any]:
         "consoletitle": False,
         "color": "no_color",
     }
-    if ffmpeg:
-        options["ffmpeg_location"] = str(Path(ffmpeg).parent)
+    if ffmpeg_dir:
+        options["ffmpeg_location"] = ffmpeg_dir
     return options
+
+
+def _ffmpeg_location() -> str:
+    """Resolved FFmpeg folder, raising a user-facing DownloadError when missing."""
+    try:
+        return require_ffmpeg_dir()
+    except MediaToolError as exc:
+        raise DownloadError(str(exc)) from exc
 
 
 class _SilentLogger:
@@ -110,6 +128,31 @@ def _import_ytdlp():
         raise DownloadError(
             "yt-dlp is not installed. Run 'pip install -r backend/requirements.txt'."
         ) from exc
+
+
+@contextmanager
+def _ffmpeg_api_context(ffmpeg_dir: str | None):
+    """Expose the resolved FFmpeg folder to yt-dlp's Python API.
+
+    ``ffmpeg_location`` in ``YoutubeDL`` options covers post-processors, but
+    yt-dlp's partial-download check calls ``FFmpegFD.available()``, which reads
+    the CLI context variable (set by ``parse_options`` only).  Without this,
+    ``download_ranges`` fails with "ffmpeg is not installed" even when FFmpeg
+    is resolved explicitly.
+    """
+    if not ffmpeg_dir:
+        yield
+        return
+    try:
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor  # type: ignore
+    except Exception:  # pragma: no cover - depends on yt-dlp internals
+        yield
+        return
+    token = FFmpegPostProcessor._ffmpeg_location.set(ffmpeg_dir)
+    try:
+        yield
+    finally:
+        FFmpegPostProcessor._ffmpeg_location.reset(token)
 
 
 def normalize_heatmap(raw: Any) -> list[dict[str, float]]:
@@ -332,7 +375,7 @@ def download_audio_only(
     options = _ydl_base_options()
     options.update(
         {
-            "format": "bestaudio/best",
+            "format": "bestaudio[abr<=128]/bestaudio/best",
             "outtmpl": {"default": str(directory / f"{filename}.%(ext)s")},
             "progress_hooks": [_progress_hook(on_progress)],
             "logger": _SilentLogger(),
@@ -380,8 +423,9 @@ def download_section(
         }
     )
     try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            ydl.download([url])
+        with _ffmpeg_api_context(options.get("ffmpeg_location")):
+            with yt_dlp.YoutubeDL(options) as ydl:
+                ydl.download([url])
     except Exception as exc:
         raise DownloadError(f"Section download failed: {_short_error(exc)}") from exc
     final = _pick_downloaded_file(directory, filename)

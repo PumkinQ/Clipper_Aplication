@@ -13,6 +13,7 @@ const {
   dialog,
   ipcMain,
   Menu,
+  session,
   shell,
 } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
@@ -262,6 +263,78 @@ function cleanupServices() {
   if (frontend) killProcessTree(frontend, "frontend");
 }
 
+// --------------------------------------------------------------------- environment
+function expandWindowsEnv(value) {
+  let result = String(value || "");
+  let previous = "";
+  for (let pass = 0; pass < 4 && result !== previous; pass += 1) {
+    previous = result;
+    result = result.replace(/%([^%]+)%/g, (match, name) => {
+      const key = Object.keys(process.env).find((candidate) => candidate.toLowerCase() === String(name).toLowerCase());
+      if (key && process.env[key] !== undefined) return process.env[key];
+      const wellKnown = {
+        systemroot: process.env.SystemRoot || "C:\\Windows",
+        windir: process.env.WINDIR || process.env.SystemRoot || "C:\\Windows",
+      }[String(name).toLowerCase()];
+      return wellKnown !== undefined ? wellKnown : match;
+    });
+  }
+  return result;
+}
+
+function readWindowsRegistryPath(key) {
+  try {
+    const result = spawnSync("reg", ["query", key, "/v", "Path"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5000,
+    });
+    if (result.status !== 0 || !result.stdout) return [];
+    const line = result.stdout
+      .split(/\r?\n/)
+      .map((entry) => entry.trim())
+      .find((entry) => /^Path\s+REG_(?:EXPAND_)?SZ\s+/i.test(entry));
+    if (!line) return [];
+    const raw = line.replace(/^Path\s+REG_(?:EXPAND_)?SZ\s+/i, "").trim();
+    return raw
+      .split(";")
+      .map((part) => expandWindowsEnv(part).trim().replace(/^"|"$/g, ""))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Build a complete Windows PATH from the current process, the Machine
+ * environment and the User environment. Launching Electron from a VBS/shortcut
+ * can leave process.env.PATH truncated; merging both registry hives ensures the
+ * Python backend (and its yt-dlp/FFmpeg subprocesses) can find ffmpeg/ffprobe.
+ */
+function buildFullEnvironmentPath() {
+  const current = [];
+  for (const key of Object.keys(process.env)) {
+    if (key.toLowerCase() === "path" && process.env[key]) {
+      current.push(...String(process.env[key]).split(";"));
+    }
+  }
+  const machine = IS_WINDOWS
+    ? readWindowsRegistryPath("HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+    : [];
+  const user = IS_WINDOWS ? readWindowsRegistryPath("HKCU\\Environment") : [];
+  const seen = new Set();
+  const merged = [];
+  for (const raw of [...current, ...machine, ...user]) {
+    const part = String(raw || "").trim().replace(/^"|"$/g, "");
+    if (!part) continue;
+    const key = IS_WINDOWS ? part.toLowerCase() : part;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(part);
+  }
+  return merged.join(IS_WINDOWS ? ";" : path.delimiter);
+}
+
 // --------------------------------------------------------------------- python discovery
 function pythonCandidates() {
   const list = [];
@@ -332,6 +405,14 @@ async function startBackend(attempt) {
     PYTHONUNBUFFERED: "1",
     PYTHONIOENCODING: "utf-8",
   };
+  const fullPath = buildFullEnvironmentPath();
+  if (fullPath) {
+    env.PATH = fullPath;
+    if (IS_WINDOWS) env.Path = fullPath;
+  }
+  writeLog(
+    `[desktop] Backend environment PATH entries: ${fullPath ? fullPath.split(IS_WINDOWS ? ";" : path.delimiter).length : 0}`,
+  );
   if (IS_PACKAGED) {
     env.CLIPPER_DATA_DIR = DATA_DIR;
     env.CLIPPER_LOGS_DIR = LOG_DIR;
@@ -685,6 +766,31 @@ async function startApplication() {
   }
 }
 
+// --------------------------------------------------------------------- downloads
+function registerDownloadHandler() {
+  // By default Electron presents the native Save dialog and then saves where the
+  // user chose. Setting CLIPPER_DOWNLOAD_DIR (useful for managed installs and
+  // automated tests) saves directly into that folder instead.
+  const overrideDir = (process.env.CLIPPER_DOWNLOAD_DIR || "").trim();
+  session.defaultSession.on("will-download", (_event, item) => {
+    const filename = path.basename(item.getFilename() || "download.bin") || "download.bin";
+    if (overrideDir) {
+      try {
+        fs.mkdirSync(overrideDir, { recursive: true });
+        item.setSavePath(path.join(overrideDir, filename));
+        writeLog(`[desktop] Downloading ${filename} to ${overrideDir}`);
+      } catch (error) {
+        writeLog(`[desktop] Could not prepare download folder: ${error && error.message}`);
+      }
+    } else {
+      writeLog(`[desktop] Download requested: ${filename}`);
+    }
+    item.once("done", (_doneEvent, state) => {
+      writeLog(`[desktop] Download ${filename} finished: ${state}`);
+    });
+  });
+}
+
 // --------------------------------------------------------------------- IPC
 function registerIpc() {
   ipcMain.handle("clipper:pick-video", async () => {
@@ -754,6 +860,7 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     Menu.setApplicationMenu(null);
+    registerDownloadHandler();
     registerIpc();
     createSplashWindow();
     void startApplication();

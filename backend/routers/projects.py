@@ -16,8 +16,10 @@ from config import EXPORTS_DIR
 from services.downloader import DownloadError, fetch_youtube_info
 from services.ingest import (
     cleanup_failed_upload,
+    run_download_sections,
     run_local_ingest,
     run_upload_ingest,
+    run_youtube_analyze,
     run_youtube_ingest,
 )
 from services.jobs import jobs
@@ -51,6 +53,10 @@ CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 class YouTubeRequest(BaseModel):
     url: str
+
+
+class DownloadSectionsRequest(BaseModel):
+    clip_ids: list[str] | None = None
 
 
 class LocalPathRequest(BaseModel):
@@ -221,16 +227,35 @@ async def youtube_info(payload: YouTubeRequest) -> dict[str, Any]:
 
 @router.post("/youtube")
 async def create_from_youtube(payload: YouTubeRequest) -> dict[str, Any]:
-    """Start a background job that downloads a YouTube/VOD video and prepares it."""
+    """Start an analyze-first job: metadata + heatmap + audio only (no full video download)."""
     url = (payload.url or "").strip()
     if not re.match(r"^https?://", url, re.IGNORECASE):
         raise HTTPException(status_code=400, detail="Please enter a valid http(s) YouTube URL.")
     project_id = new_project_id()
     job = jobs.submit(
-        "youtube_ingest",
+        "youtube_analyze",
         project_id,
-        lambda j: run_youtube_ingest(project_id, url, j),
-        message="Queued download",
+        lambda j: run_youtube_analyze(project_id, url, j),
+        message="Queued analyze & map moments",
+    )
+    return {"project_id": project_id, "job": job.to_dict()}
+
+
+@router.post("/{project_id}/download-clips")
+async def download_clip_sections(project_id: str, payload: DownloadSectionsRequest) -> dict[str, Any]:
+    """Download only the selected clip ranges from YouTube (section download)."""
+    project = require_project(project_id)
+    if project.get("source_type") != "youtube":
+        raise HTTPException(status_code=400, detail="Clip section downloads are only available for YouTube projects.")
+    if project.get("status") != "ready":
+        raise HTTPException(status_code=400, detail="Project is not ready yet.")
+    if not (project.get("clips") or []):
+        raise HTTPException(status_code=400, detail="No clips available. Detect or add clips first.")
+    job = jobs.submit(
+        "download_sections",
+        project_id,
+        lambda j: run_download_sections(project_id, payload.clip_ids, j),
+        message="Queued clip section download",
     )
     return {"project_id": project_id, "job": job.to_dict()}
 

@@ -106,6 +106,7 @@ export interface CaptionsPanelProps {
   transcribeMessage: string;
   onSave: (segments: CaptionSegment[]) => Promise<boolean>;
   onDelete: () => Promise<boolean>;
+  onDownloadSubtitle?: (format: "srt" | "ass") => Promise<boolean>;
   selectedClipCount: number;
   busy?: boolean;
 }
@@ -121,6 +122,7 @@ export function CaptionsPanel({
   transcribeMessage,
   onSave,
   onDelete,
+  onDownloadSubtitle,
   selectedClipCount,
   busy,
 }: CaptionsPanelProps) {
@@ -135,8 +137,19 @@ export function CaptionsPanel({
   const [manualMode, setManualMode] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [downloadingSubtitle, setDownloadingSubtitle] = useState<"srt" | "ass" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const handleDownloadSubtitle = async (format: "srt" | "ass") => {
+    if (!onDownloadSubtitle || downloadingSubtitle) return;
+    setDownloadingSubtitle(format);
+    try {
+      await onDownloadSubtitle(format);
+    } finally {
+      setDownloadingSubtitle(null);
+    }
+  };
 
   // Rebuild the editor whenever the selected clip or saved caption changes.
   useEffect(() => {
@@ -484,6 +497,43 @@ export function CaptionsPanel({
                 <span>Device: {(caption.device || "—").toUpperCase()}</span>
                 <span>Lines: {draft.length}</span>
                 {caption.edited && <span className="text-amber-300">Manually edited</span>}
+              </div>
+            )}
+
+            {hasCaption && onDownloadSubtitle && (
+              <div className="flex items-center gap-1.5 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2 py-1.5">
+                <span className="text-[10px] font-medium text-slate-400">Subtitles</span>
+                <span className="text-[10px] text-slate-600">clip timing</span>
+                <div className="ml-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSubtitle("srt")}
+                    disabled={!!downloadingSubtitle}
+                    className="btn-secondary px-2 py-1 text-[10px]"
+                    title="Download .srt subtitles for this clip"
+                  >
+                    {downloadingSubtitle === "srt" ? (
+                      <Spinner className="h-3 w-3" />
+                    ) : (
+                      <Languages className="h-3 w-3" />
+                    )}
+                    .SRT
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSubtitle("ass")}
+                    disabled={!!downloadingSubtitle}
+                    className="btn-secondary px-2 py-1 text-[10px]"
+                    title="Download .ass subtitles with the current font and word-highlight styling"
+                  >
+                    {downloadingSubtitle === "ass" ? (
+                      <Spinner className="h-3 w-3" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    .ASS
+                  </button>
+                </div>
               </div>
             )}
 

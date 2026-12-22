@@ -296,12 +296,13 @@ export function NewProjectForm({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <p className="max-w-[270px] text-[11px] leading-snug text-slate-500">
-                Downloads the best MP4 up to 1080p and analyzes audio spikes + YouTube heatmap.
+              <p className="max-w-[290px] text-[11px] leading-snug text-slate-500">
+                Fetches metadata + the Most Replayed heatmap and downloads only the low-bitrate audio to map
+                moments. Full video quality is downloaded only for the clips you keep.
               </p>
               <button type="submit" className="btn-primary" disabled={disabled || !youtubeUrl.trim()}>
                 {starting ? <Spinner className="h-4 w-4" /> : <Youtube className="h-4 w-4" />}
-                Download &amp; analyze
+                Analyze &amp; map moments
               </button>
             </div>
           </form>

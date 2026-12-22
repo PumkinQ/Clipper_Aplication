@@ -131,8 +131,16 @@ def _detect_ffmpeg(binary: str | None) -> dict[str, Any]:
     return info
 
 
-def _detect_ffprobe(binary: str | None) -> dict[str, Any]:
+def _detect_ffprobe(binary: str | None, ffmpeg: dict[str, Any] | None = None) -> dict[str, Any]:
     if not binary:
+        # With imageio-ffmpeg only, probe_media falls back to `ffmpeg -i`.
+        if ffmpeg and ffmpeg.get("available") and ffmpeg.get("version"):
+            return {
+                "available": True,
+                "path": ffmpeg.get("path"),
+                "version": f"via FFmpeg ({ffmpeg['version']})",
+                "fallback": True,
+            }
         return {"available": False, "path": None, "version": None}
     try:
         proc = run_command([binary, "-hide_banner", "-version"], timeout=15)
@@ -200,7 +208,7 @@ def _collect(config: AppConfig) -> dict[str, Any]:
     ytdlp_bin = find_binary("yt-dlp")
 
     ffmpeg = _detect_ffmpeg(ffmpeg_bin)
-    ffprobe = _detect_ffprobe(ffprobe_bin)
+    ffprobe = _detect_ffprobe(ffprobe_bin, ffmpeg)
     ytdlp = _detect_ytdlp(ytdlp_bin)
     cuda = _detect_gpu()
     cuda["nvenc_available"] = bool(cuda["available"] and ffmpeg["encoders"].get("h264_nvenc"))

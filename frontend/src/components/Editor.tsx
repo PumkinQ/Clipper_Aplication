@@ -21,12 +21,14 @@ import {
   deleteClipCaptions,
   deleteExport,
   detectHighlights,
+  downloadClipSections,
   getFonts,
   getProject,
   getWaveform,
   listExports,
   openExportFolder,
   patchClip,
+  requestSubtitles,
   startExport,
   startTranscription,
   updateClipCaptions,
@@ -86,6 +88,40 @@ function jobActive(job: Job | null): boolean {
 interface TimeGap {
   start: number;
   end: number;
+}
+
+/** True when a downloaded section file covers the clip's current range. */
+function sectionCoversClip(project: Project | null, clip: Clip): boolean {
+  if (!project || project.source_type !== "youtube" || project.has_source_video) return false;
+  const entry = project.clip_media?.[clip.id];
+  if (!entry || !entry.file) return false;
+  // Slightly stricter than the backend's 0.08 s tolerance so the UI always
+  // requests a re-download before the backend would reject the export.
+  const tolerance = 0.075;
+  return (
+    entry.source_end > entry.source_start &&
+    clip.start >= entry.source_start - tolerance &&
+    clip.end <= entry.source_end + tolerance
+  );
+}
+
+function youtubeIdFor(project: Project): string | null {
+  if (project.source_type !== "youtube" || project.has_source_video) return null;
+  if (project.youtube_id) return project.youtube_id;
+  const raw = project.source_url || project.original_url || "";
+  const match = raw.match(/(?:youtu\.be\/|v=|live\/|shorts\/|embed\/)([A-Za-z0-9_-]{6,})/);
+  return match ? match[1] : null;
+}
+
+function triggerBrowserDownload(url: string, filename?: string): void {
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  if (filename) anchor.download = filename;
+  anchor.rel = "noopener";
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
 }
 
 /** Free (unclipped) intervals of the source video, in chronological order. */
@@ -152,6 +188,7 @@ export function Editor({ projectId }: { projectId: string }) {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportRunning, setExportRunning] = useState(false);
   const [exportJob, setExportJob] = useState<Job | null>(null);
+  const [exportPhase, setExportPhase] = useState<"idle" | "download" | "render">("idle");
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportResult, setExportResult] = useState<ExportJobResult | null>(null);
   const exportRunningRef = useRef(false);
@@ -726,6 +763,30 @@ export function Editor({ projectId }: { projectId: string }) {
     void fetchExports();
   }, [fetchExports]);
 
+  const handleDownloadSubtitles = useCallback(
+    async (format: "srt" | "ass", clipId?: string | null): Promise<boolean> => {
+      if (!project) return false;
+      try {
+        const res = await requestSubtitles(project.id, {
+          format,
+          clip_id: clipId ?? null,
+          clip_ids: clipId ? null : project.clips.filter((c) => c.selected).map((c) => c.id),
+          style: captionStyle,
+          aspect: exportSettings.aspect,
+          transition: exportSettings.transition,
+          transition_duration: exportSettings.transition_duration,
+        });
+        triggerBrowserDownload(res.url, res.filename);
+        push("success", `Downloaded ${res.filename} (${res.cues} cue${res.cues === 1 ? "" : "s"}).`);
+        return true;
+      } catch (err) {
+        push("error", errorMessage(err));
+        return false;
+      }
+    },
+    [project, captionStyle, exportSettings, push],
+  );
+
   const handleStartExport = useCallback(async () => {
     if (!project || exportRunningRef.current) return;
     if (project.status !== "ready") return;
@@ -739,8 +800,50 @@ export function Editor({ projectId }: { projectId: string }) {
     setExportError(null);
     setExportResult(null);
     setExportJob(null);
+    setExportPhase("idle");
     setPlaying(false);
     try {
+      // Analyze-first YouTube projects only hold audio + heatmap metadata, so
+      // download the selected clip sections (yt-dlp --download-sections) before
+      // rendering. Already-covered sections are skipped by the backend.
+      let latestProject = project;
+      if (project.source_type === "youtube" && !project.has_source_video) {
+        const includedClips = project.clips.filter((clip) => includedIds.includes(clip.id));
+        const missingIds = includedClips
+          .filter((clip) => !sectionCoversClip(latestProject, clip))
+          .map((clip) => clip.id);
+        if (missingIds.length > 0) {
+          setExportPhase("download");
+          const acceptedSections = await downloadClipSections(project.id, missingIds);
+          if (mountedRef.current) setExportJob(acceptedSections.job);
+          const sectionsFinal = await waitForJob(
+            acceptedSections.job.id,
+            (job) => {
+              if (mountedRef.current) setExportJob(job);
+            },
+            { intervalMs: 600 },
+          );
+          if (!mountedRef.current) return;
+          if (sectionsFinal.status !== "completed") {
+            const message = sectionsFinal.error || "Downloading the selected clip sections failed.";
+            setExportError(message);
+            push("error", message);
+            return;
+          }
+          const refreshed = await refreshProject();
+          if (refreshed) latestProject = refreshed;
+          const stillMissing = includedClips.filter((clip) => !sectionCoversClip(latestProject, clip));
+          if (stillMissing.length > 0) {
+            const message = `Clip section download did not cover: ${stillMissing
+              .map((clip) => clip.label)
+              .join(", ")}. Try again or trim the clip.`;
+            setExportError(message);
+            push("error", message);
+            return;
+          }
+        }
+      }
+      setExportPhase("render");
       const accepted = await startExport(
         project.id,
         exportSettings,
@@ -789,6 +892,7 @@ export function Editor({ projectId }: { projectId: string }) {
       if (mountedRef.current) {
         setExportRunning(false);
         setExportJob(null);
+        setExportPhase("idle");
       }
     }
   }, [project, exportSettings, captionStyle, refreshProject, fetchExports, push]);
@@ -901,7 +1005,7 @@ export function Editor({ projectId }: { projectId: string }) {
           <h1 className="truncate text-base font-semibold text-white">{project.title || "Preparing project"}</h1>
           <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
             {downloading
-              ? "Downloading the video and extracting audio…"
+              ? "Fetching video info, audio and analysing highlights…"
               : "Probing the video, building the waveform and analyzing highlights…"}
           </p>
           <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
@@ -929,7 +1033,12 @@ export function Editor({ projectId }: { projectId: string }) {
   const exportProgress = exportJob?.progress ?? 0;
   const exportMessage = exportJob?.message ?? "";
   const heatmapAvailable = (project.heatmap?.length ?? 0) > 0;
-  const sourceMissing = project.has_source_video === false;
+  const youtubeId = youtubeIdFor(project);
+  const analysisOnlyYoutube = project.source_type === "youtube" && !project.has_source_video;
+  const sourceMissing = project.has_source_video === false && !analysisOnlyYoutube;
+  const downloadedClipCount = analysisOnlyYoutube
+    ? clips.filter((clip) => sectionCoversClip(project, clip)).length
+    : clips.length;
 
   const setAspect = (aspect: ExportSettings["aspect"]) => handleExportSettingsChange({ aspect });
   const setVerticalFill = (vertical_fill: ExportSettings["vertical_fill"]) =>
@@ -969,9 +1078,11 @@ export function Editor({ projectId }: { projectId: string }) {
                 {formatClock(project.duration || 0)}
               </span>
               <span className="hidden font-mono md:inline">
-                {project.width}×{project.height}
+                {project.width && project.height
+                  ? `${project.width}×${project.height}`
+                  : "size on export"}
               </span>
-              <span className="font-mono">{Math.round(project.fps || 0)} fps</span>
+              {project.fps ? <span className="font-mono">{Math.round(project.fps)} fps</span> : null}
             </div>
           </div>
         </div>
@@ -1028,6 +1139,18 @@ export function Editor({ projectId }: { projectId: string }) {
                 file is back in place.
               </div>
             )}
+            {analysisOnlyYoutube && (
+              <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-sky-500/25 bg-sky-500/[0.08] px-3 py-2 text-[11px] leading-snug text-sky-200">
+                <Youtube className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  Analyze-first mode: preview streams from YouTube, and only the clip ranges you export are
+                  downloaded in full quality.
+                </span>
+                <span className="ml-auto rounded-full bg-black/25 px-2 py-0.5 font-mono text-[10px]">
+                  {downloadedClipCount}/{clips.length} sections saved
+                </span>
+              </div>
+            )}
             <Preview
               projectId={project.id}
               duration={project.duration || 0}
@@ -1057,6 +1180,7 @@ export function Editor({ projectId }: { projectId: string }) {
               onSeek={handleSeek}
               onSelectClip={handleSelectClip}
               onTrimClip={handleTrimClip}
+              youtubeId={youtubeId}
             />
           </section>
 
@@ -1126,6 +1250,7 @@ export function Editor({ projectId }: { projectId: string }) {
                     transcribeMessage={transcribeMessage}
                     onSave={handleSaveCaptions}
                     onDelete={handleDeleteCaptions}
+                    onDownloadSubtitle={(format) => handleDownloadSubtitles(format, selectedClipId)}
                     selectedClipCount={selectedClipCount}
                     busy={detecting || exportRunning}
                   />
@@ -1158,6 +1283,7 @@ export function Editor({ projectId }: { projectId: string }) {
         settings={exportSettings}
         onSettingsChange={handleExportSettingsChange}
         exporting={exportRunning}
+        exportPhase={exportPhase}
         exportProgress={exportProgress}
         exportMessage={exportMessage}
         exportError={exportError}
@@ -1166,6 +1292,7 @@ export function Editor({ projectId }: { projectId: string }) {
         outputDir={outputDir}
         exportsLoading={exportsLoading}
         onStart={() => void handleStartExport()}
+        onDownloadSubtitles={handleDownloadSubtitles}
         onDeleteExport={handleDeleteExport}
         onOpenFolder={() => void handleOpenExportFolder()}
         onRefreshExports={() => void fetchExports()}

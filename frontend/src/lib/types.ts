@@ -127,6 +127,14 @@ export interface CaptionDoc {
   edited?: boolean;
 }
 
+export interface ExportSubtitleFile {
+  format: "srt" | "ass";
+  filename: string;
+  size?: number;
+  url?: string;
+  exists?: boolean;
+}
+
 export interface ExportEntry {
   id: string;
   filename: string;
@@ -141,9 +149,38 @@ export interface ExportEntry {
   label: string;
   aspect?: AspectRatio;
   transition?: TransitionName | null;
+  subtitles?: ExportSubtitleFile[];
   created_at: string;
   url?: string;
   exists?: boolean;
+}
+
+export interface ClipMediaEntry {
+  file: string;
+  source_start: number;
+  source_end: number;
+  downloaded_at?: string;
+}
+
+export interface SubtitleRequestPayload {
+  format: "srt" | "ass";
+  clip_id?: string | null;
+  clip_ids?: string[] | null;
+  style?: CaptionStyle;
+  aspect?: AspectRatio;
+  transition?: TransitionName;
+  transition_duration?: number;
+}
+
+export interface SubtitleResponse {
+  project_id: string;
+  filename: string;
+  format: "srt" | "ass";
+  cues: number;
+  clip_ids: string[];
+  duration: number;
+  size: number;
+  url: string;
 }
 
 export interface ExportsListing {
@@ -167,9 +204,13 @@ export interface Project {
   status: "processing" | "downloading" | "ready" | "error";
   source_type: SourceType;
   source_url?: string | null;
+  original_url?: string | null;
   source_path?: string | null;
   video_file?: string | null;
   uploader?: string | null;
+  youtube_id?: string | null;
+  analysis_only?: boolean;
+  clip_media?: Record<string, ClipMediaEntry>;
   duration: number;
   width: number;
   height: number;
@@ -256,6 +297,7 @@ export interface CaptionStyle {
 export interface ExportSettings {
   mode: ExportMode;
   captions_enabled: boolean;
+  subtitles_sidecar: boolean;
   transition: TransitionName;
   transition_duration: number;
   aspect: AspectRatio;

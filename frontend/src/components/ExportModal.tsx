@@ -65,6 +65,7 @@ export interface ExportModalProps {
   settings: ExportSettings;
   onSettingsChange: (patch: Partial<ExportSettings>) => void;
   exporting: boolean;
+  exportPhase?: "idle" | "download" | "render";
   exportProgress: number;
   exportMessage: string;
   exportError: string | null;
@@ -73,6 +74,7 @@ export interface ExportModalProps {
   outputDir: string | null;
   exportsLoading: boolean;
   onStart: () => void;
+  onDownloadSubtitles: (format: "srt" | "ass", clipId?: string | null) => Promise<boolean>;
   onDeleteExport: (filename: string) => Promise<boolean>;
   onOpenFolder: () => void;
   onRefreshExports: () => void;
@@ -91,6 +93,7 @@ export function ExportModal({
   settings,
   onSettingsChange,
   exporting,
+  exportPhase = "idle",
   exportProgress,
   exportMessage,
   exportError,
@@ -99,12 +102,14 @@ export function ExportModal({
   outputDir,
   exportsLoading,
   onStart,
+  onDownloadSubtitles,
   onDeleteExport,
   onOpenFolder,
   onRefreshExports,
 }: ExportModalProps) {
   const [confirmEntry, setConfirmEntry] = useState<ExportEntry | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [subtitleBusy, setSubtitleBusy] = useState<string | null>(null);
 
   const included = useMemo(
     () =>
@@ -124,7 +129,18 @@ export function ExportModal({
   const outFps = !fps || fps > 60 ? 30 : Math.round(fps * 1000) / 1000;
   const vertical = settings.aspect === "vertical";
   const merged = settings.mode === "merged";
-  const canExport = included.length > 0 && !exporting && !!width && !!height;
+  const canExport = included.length > 0 && !exporting;
+
+  const handleDownloadSubtitles = async (format: "srt" | "ass", clipId?: string | null) => {
+    const key = `${clipId ?? "merged"}-${format}`;
+    if (subtitleBusy) return;
+    setSubtitleBusy(key);
+    try {
+      await onDownloadSubtitles(format, clipId);
+    } finally {
+      setSubtitleBusy(null);
+    }
+  };
 
   const handleDelete = async () => {
     if (!confirmEntry || deleting) return;
@@ -156,7 +172,9 @@ export function ExportModal({
               {exporting ? (
                 <span className="inline-flex items-center gap-2 text-slate-300">
                   <Spinner className="h-3.5 w-3.5 text-accent-soft" />
-                  Rendering with FFmpeg — keep this tab open.
+                  {exportPhase === "download"
+                    ? "Downloading only the selected clip ranges — keep this tab open."
+                    : "Rendering with FFmpeg — keep this tab open."}
                 </span>
               ) : included.length === 0 ? (
                 <span className="text-amber-300">Mark at least one clip as included to export.</span>
@@ -182,7 +200,9 @@ export function ExportModal({
                   <Rocket className="h-4 w-4" />
                 )}
                 {exporting
-                  ? "Rendering…"
+                  ? exportPhase === "download"
+                    ? "Downloading clips…"
+                    : "Rendering…"
                   : merged
                     ? `Export merged clip${included.length === 1 ? "" : "s"}`
                     : `Export ${included.length || ""} clip${included.length === 1 ? "" : "s"}`}
@@ -385,6 +405,24 @@ export function ExportModal({
                   style.uppercase ? "UPPERCASE" : "as written"
                 }`}
               />
+              <Toggle
+                checked={settings.subtitles_sidecar}
+                disabled={exporting}
+                onChange={(value) => onSettingsChange({ subtitles_sidecar: value })}
+                label={
+                  <span className="inline-flex items-center gap-1.5 font-semibold">
+                    <Sparkles className="h-3.5 w-3.5 text-accent-soft" />
+                    Save separate .srt + .ass
+                  </span>
+                }
+                hint="Writes subtitle files next to each video (clip-timed, or merged-timeline for compilations)."
+              />
+              {!settings.captions_enabled && settings.subtitles_sidecar && (
+                <p className="text-[10px] leading-snug text-slate-500">
+                  Clean video mode: rendered clips have no burned-in text, and captions are exported as
+                  separate subtitle files instead.
+                </p>
+              )}
               <div className="flex items-center gap-2 pl-0.5">
                 <span className="text-[10px] text-slate-500">Palette</span>
                 {[style.primary_color, style.highlight_color, style.outline_color].map((color, index) => (
@@ -507,6 +545,99 @@ export function ExportModal({
               </section>
             )}
 
+            {/* standalone subtitle downloads */}
+            <section className="space-y-2 rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Captions className="h-3.5 w-3.5 text-accent-soft" />
+                <span className="text-xs font-semibold text-slate-200">Subtitle files</span>
+                <span className="text-[10px] text-slate-500">· no video render needed</span>
+                <div className="ml-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSubtitles("srt", null)}
+                    disabled={includedWithCaptions.length === 0 || !!subtitleBusy}
+                    className="btn-secondary px-2 py-1 text-[10px]"
+                    title="Download .srt for the included clips (merged timeline when multiple clips are included)"
+                  >
+                    {subtitleBusy === "merged-srt" ? (
+                      <Spinner className="h-3 w-3" />
+                    ) : (
+                      <Download className="h-3 w-3" />
+                    )}
+                    .SRT
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSubtitles("ass", null)}
+                    disabled={includedWithCaptions.length === 0 || !!subtitleBusy}
+                    className="btn-secondary px-2 py-1 text-[10px]"
+                    title="Download styled .ass (custom font + word-highlight animations) for the included clips"
+                  >
+                    {subtitleBusy === "merged-ass" ? (
+                      <Spinner className="h-3 w-3" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    .ASS
+                  </button>
+                </div>
+              </div>
+              {included.length === 0 ? (
+                <p className="text-[10px] leading-snug text-slate-500">
+                  Include at least one clip with captions to download subtitles.
+                </p>
+              ) : (
+                <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                  {included.map((clip) => {
+                    const hasCaptions = (captions[clip.id]?.segments.length ?? 0) > 0;
+                    return (
+                      <div
+                        key={clip.id}
+                        className="flex items-center gap-2 rounded-lg border border-white/[0.05] bg-black/20 px-2 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[11px] font-medium text-slate-200">
+                            {clip.label}
+                          </div>
+                          <div className="font-mono text-[9px] text-slate-500">
+                            {hasCaptions
+                              ? `${captions[clip.id]?.segments.length ?? 0} caption lines`
+                              : "no captions yet"}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadSubtitles("srt", clip.id)}
+                          disabled={!hasCaptions || !!subtitleBusy}
+                          className="btn-secondary px-1.5 py-1 text-[10px] disabled:opacity-40"
+                          title={`Download .srt subtitles for ${clip.label}`}
+                        >
+                          {subtitleBusy === `${clip.id}-srt` ? (
+                            <Spinner className="h-3 w-3" />
+                          ) : (
+                            "SRT"
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadSubtitles("ass", clip.id)}
+                          disabled={!hasCaptions || !!subtitleBusy}
+                          className="btn-secondary px-1.5 py-1 text-[10px] disabled:opacity-40"
+                          title={`Download styled .ass subtitles for ${clip.label}`}
+                        >
+                          {subtitleBusy === `${clip.id}-ass` ? (
+                            <Spinner className="h-3 w-3" />
+                          ) : (
+                            "ASS"
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
             {/* job status */}
             {(exporting || exportError || exportResult) && (
               <section className="space-y-2">
@@ -515,9 +646,14 @@ export function ExportModal({
                     <div className="flex items-center gap-2">
                       <Spinner className="h-4 w-4 shrink-0 text-accent-soft" />
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-white">Rendering export…</div>
+                        <div className="text-xs font-semibold text-white">
+                          {exportPhase === "download" ? "Downloading selected clips…" : "Rendering export…"}
+                        </div>
                         <div className="mt-0.5 truncate text-[11px] text-slate-400">
-                          {exportMessage || "Starting FFmpeg"}
+                          {exportMessage ||
+                            (exportPhase === "download"
+                              ? "Fetching only the selected clip ranges with yt-dlp"
+                              : "Starting FFmpeg")}
                         </div>
                       </div>
                       <span className="font-mono text-xs text-slate-300">
@@ -680,6 +816,28 @@ export function ExportModal({
                           <Download className="h-3.5 w-3.5" />
                           MP4
                         </a>
+                        {(entry.subtitles || []).map((sub) => {
+                          const subHref =
+                            sub.url ||
+                            `/api/exports/${encodeURIComponent(projectId)}/${encodeURIComponent(
+                              sub.filename,
+                            )}`;
+                          const subLabel = sub.format === "ass" ? "ASS" : "SRT";
+                          return (
+                            <a
+                              key={`${entry.id}-${sub.filename}`}
+                              href={subHref}
+                              download={sub.filename}
+                              className={cn(
+                                "btn-secondary shrink-0 px-1.5 py-1.5 text-[10px]",
+                                sub.exists === false && "pointer-events-none opacity-40",
+                              )}
+                              title={`Download ${subLabel} subtitles (${sub.filename})`}
+                            >
+                              {subLabel}
+                            </a>
+                          );
+                        })}
                         <button
                           type="button"
                           onClick={() => setConfirmEntry(entry)}

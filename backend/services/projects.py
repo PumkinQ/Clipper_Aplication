@@ -199,6 +199,54 @@ def video_path_for(project: dict[str, Any]) -> Path | None:
     return None
 
 
+def clip_media_path(project: dict[str, Any], clip: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve a downloaded section file for a clip, if it covers the clip range.
+
+    Analyze-first YouTube projects don't keep the full video around; instead
+    only the selected clip ranges are downloaded into ``workspace/<id>/sections``
+    with yt-dlp.  Returned ``offset`` is the seek position inside that section
+    file corresponding to the clip's start time.
+    """
+    directory = existing_project_dir(project.get("id", ""))
+    if not directory:
+        return None
+    media_map = project.get("clip_media") or {}
+    if not isinstance(media_map, dict):
+        return None
+    entry = media_map.get(clip.get("id"))
+    if not isinstance(entry, dict):
+        return None
+    rel = entry.get("file")
+    if not rel or not isinstance(rel, str):
+        return None
+    try:
+        root = directory.resolve()
+        candidate = (root / rel).resolve()
+        candidate.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    if not candidate.is_file():
+        return None
+    try:
+        source_start = float(entry.get("source_start", 0.0))
+        source_end = float(entry.get("source_end", source_start))
+        clip_start = float(clip.get("start", 0.0))
+        clip_end = float(clip.get("end", clip_start))
+    except (TypeError, ValueError):
+        return None
+    if source_end <= source_start or clip_end <= clip_start:
+        return None
+    tolerance = 0.08
+    if clip_start < source_start - tolerance or clip_end > source_end + tolerance:
+        return None
+    return {
+        "path": candidate,
+        "offset": max(0.0, clip_start - source_start),
+        "source_start": source_start,
+        "source_end": source_end,
+    }
+
+
 def analysis_audio_path(project: dict[str, Any]) -> Path | None:
     directory = existing_project_dir(project["id"])
     if not directory:

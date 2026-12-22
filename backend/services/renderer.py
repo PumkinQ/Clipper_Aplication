@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Literal
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field
 
@@ -27,6 +28,7 @@ from services.hardware import detect_hardware
 from services.jobs import Job
 from services.media import MediaToolError, probe_media, run_ffmpeg_with_progress
 from services.projects import (
+    clip_media_path,
     export_dir,
     load_project,
     mutate_project,
@@ -34,7 +36,12 @@ from services.projects import (
     project_dir,
     video_path_for,
 )
-from services.subtitle_ass import CaptionStyle, write_ass
+from services.subtitle_ass import (
+    CaptionStyle,
+    clip_and_shift_segments,
+    write_ass,
+    write_srt,
+)
 
 TransitionName = Literal[
     "none",
@@ -66,6 +73,7 @@ class ExportRequest(BaseModel):
     fade_in: bool = True
     fade_out: bool = True
     fade_duration: float = Field(default=0.5, ge=0.1, le=2.0)
+    subtitles_sidecar: bool = True
 
 
 @dataclass
@@ -208,13 +216,35 @@ def _validate_clips(project: dict[str, Any], request: ExportRequest) -> list[dic
         selected = [c for c in clips if c.get("selected", True)]
     if not selected:
         raise ValueError("No clips selected for export. Select at least one clip first.")
+    full_source = video_path_for(project)
     cleaned: list[dict[str, Any]] = []
     for clip in selected:
         start = max(0.0, float(clip["start"]))
         end = min(duration, float(clip["end"])) if duration > 0 else float(clip["end"])
         if end - start < 0.2:
             raise ValueError(f"Clip '{clip.get('label', clip['id'])}' is too short to export.")
-        cleaned.append({"id": clip["id"], "start": start, "end": end, "label": clip.get("label") or "Clip"})
+        label = clip.get("label") or "Clip"
+        section = clip_media_path(project, {**clip, "start": start, "end": end})
+        if section is not None:
+            source_path = str(section["path"])
+            media_offset = float(section["offset"])
+        elif full_source is not None:
+            source_path = str(full_source)
+            media_offset = start
+        else:
+            raise ValueError(
+                f"Clip '{label}' has not been downloaded yet. Download the selected clip sections before exporting."
+            )
+        cleaned.append(
+            {
+                "id": clip["id"],
+                "start": start,
+                "end": end,
+                "label": label,
+                "source_path": source_path,
+                "media_offset": media_offset,
+            }
+        )
     return cleaned
 
 
@@ -237,8 +267,8 @@ def _render_single_clip(
     ctx: RenderContext,
     on_progress: Callable[[float], None] | None,
 ) -> None:
-    start = float(clip["start"])
-    duration = max(0.05, float(clip["end"]) - start)
+    start = float(clip.get("media_offset", clip["start"]))
+    duration = max(0.05, float(clip["end"]) - float(clip["start"]))
 
     statements, base_label = _base_filters(aspect, vertical_fill, out_w, out_h, fps)
     post_video: list[str] = []
@@ -389,15 +419,77 @@ def _stitch_merged(
     _execute_ffmpeg(ctx, build_args, total_duration=total, cwd=workspace, on_progress=on_progress)
 
 
+# --------------------------------------------------------------------- subtitles
+def _merged_offsets(
+    durations: list[float],
+    transition: str,
+    requested_transition_duration: float,
+) -> tuple[list[float], float]:
+    """Offsets + total duration of clips in the merged timeline.
+
+    Mirrors the xfade/acrossfade math in :func:`_stitch_merged` so sidecar
+    subtitle files line up with the rendered compilation.
+    """
+    count = len(durations)
+    if count == 0:
+        return [], 0.0
+    if count == 1:
+        return [0.0], float(durations[0])
+    if transition == "none":
+        offsets: list[float] = []
+        cursor = 0.0
+        for duration in durations:
+            offsets.append(cursor)
+            cursor += float(duration)
+        return offsets, cursor
+    trans_durs = [
+        max(0.05, min(requested_transition_duration, 0.45 * durations[i], 0.45 * durations[i + 1]))
+        for i in range(count - 1)
+    ]
+    offsets = [0.0]
+    chain = float(durations[0])
+    for i in range(1, count):
+        overlap = trans_durs[i - 1]
+        offsets.append(max(0.0, chain - overlap))
+        chain = chain + float(durations[i]) - overlap
+    return offsets, chain
+
+
+def _write_sidecars(
+    *,
+    video_path: Path,
+    segments: list[dict[str, Any]] | None,
+    duration: float,
+    style: CaptionStyle,
+    out_w: int,
+    out_h: int,
+    clip_start: float = 0.0,
+) -> list[tuple[str, Path]]:
+    """Write ``.srt`` + ``.ass`` files next to an exported video."""
+    if not segments:
+        return []
+    written: list[tuple[str, Path]] = []
+    srt_path = video_path.with_suffix(".srt")
+    srt_count = write_srt(srt_path, segments, duration, style, clip_start=clip_start)
+    if srt_count > 0:
+        written.append(("srt", srt_path))
+    else:
+        srt_path.unlink(missing_ok=True)
+    ass_path = video_path.with_suffix(".ass")
+    ass_count = write_ass(ass_path, segments, duration, style, out_w, out_h, clip_start=clip_start)
+    if ass_count > 0:
+        written.append(("ass", ass_path))
+    else:
+        ass_path.unlink(missing_ok=True)
+    return written
+
+
 # --------------------------------------------------------------------- export worker
 def render_project_export(project_id: str, request: ExportRequest, job: Job) -> dict[str, Any]:
     """Worker: render selected clips to ``backend/exports/<project_id>/``."""
     project = load_project(project_id)
     if project is None:
         raise FileNotFoundError("Project not found")
-    source = video_path_for(project)
-    if source is None:
-        raise FileNotFoundError("Source video is missing")
     if not project.get("has_audio", True):
         raise ValueError("The source video has no audio track, so it cannot be rendered.")
 
@@ -468,7 +560,7 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                 output_path = _unique_path(exports_dir, filename[:-4])
                 on_progress = job_progress_mapper(job, base_pct, base_pct + span * 0.96, f"[{index + 1}/{total_clips}] Rendering '{label}'…")
                 _render_single_clip(
-                    source=source,
+                    source=Path(clip["source_path"]),
                     workspace=workspace,
                     out_w=out_w,
                     out_h=out_h,
@@ -485,7 +577,30 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                     ctx=ctx,
                     on_progress=on_progress,
                 )
-                rendered.append(_manifest_entry(output_path, clips=[clip], mode="individual", label=label, request=request))
+                sidecars: list[tuple[str, Path]] = []
+                if request.subtitles_sidecar:
+                    caption = captions_map.get(clip["id"])
+                    segments = (caption or {}).get("segments") if caption else None
+                    if segments:
+                        sidecars = _write_sidecars(
+                            video_path=output_path,
+                            segments=segments,
+                            duration=duration,
+                            style=request.style,
+                            out_w=out_w,
+                            out_h=out_h,
+                            clip_start=clip["start"],
+                        )
+                rendered.append(
+                    _manifest_entry(
+                        output_path,
+                        clips=[clip],
+                        mode="individual",
+                        label=label,
+                        request=request,
+                        subtitles=sidecars,
+                    )
+                )
         # -------------------------------------------------------------- merged
         else:
             total_clips = len(clips)
@@ -522,7 +637,7 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                 tmp_video = tmp_root / f"clip_{index:02d}.mp4"
                 on_progress = job_progress_mapper(job, base_pct, base_pct + span * 0.96, f"[{index + 1}/{total_clips}] Preparing '{label}'…")
                 _render_single_clip(
-                    source=source,
+                    source=Path(clip["source_path"]),
                     workspace=workspace,
                     out_w=out_w,
                     out_h=out_h,
@@ -557,7 +672,7 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                         ass_rel = rel
                 on_progress = job_progress_mapper(job, 70.0, 98.0, "Rendering final clip…")
                 _render_single_clip(
-                    source=source,
+                    source=Path(only["clip"]["source_path"]),
                     workspace=workspace,
                     out_w=out_w,
                     out_h=out_h,
@@ -590,6 +705,44 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                     on_progress=on_progress,
                 )
             label = f"Merged ({len(prepared)} clips)" if len(prepared) > 1 else clips[0]["label"]
+            sidecars = []
+            if request.subtitles_sidecar and len(prepared) >= 1:
+                durations = [p["duration"] for p in prepared]
+                if len(prepared) == 1:
+                    offsets, total_duration = [0.0], durations[0]
+                else:
+                    offsets, total_duration = _merged_offsets(
+                        durations, request.transition, request.transition_duration
+                    )
+                combined_segments: list[dict[str, Any]] = []
+                for prepared_item, offset in zip(prepared, offsets):
+                    clip_info = prepared_item["clip"]
+                    caption = captions_map.get(clip_info["id"])
+                    segments = (caption or {}).get("segments") if caption else None
+                    if not segments:
+                        continue
+                    combined_segments.extend(
+                        clip_and_shift_segments(
+                            segments,
+                            clip_info["start"],
+                            min(
+                                prepared_item["duration"],
+                                float(clip_info["end"]) - float(clip_info["start"]),
+                            ),
+                            offset=offset,
+                        )
+                    )
+                combined_segments.sort(key=lambda s: s["start"])
+                if combined_segments:
+                    sidecars = _write_sidecars(
+                        video_path=final_path,
+                        segments=combined_segments,
+                        duration=total_duration,
+                        style=request.style,
+                        out_w=out_w,
+                        out_h=out_h,
+                        clip_start=0.0,
+                    )
             rendered.append(
                 _manifest_entry(
                     final_path,
@@ -597,6 +750,7 @@ def render_project_export(project_id: str, request: ExportRequest, job: Job) -> 
                     mode="merged",
                     label=label,
                     request=request,
+                    subtitles=sidecars,
                 )
             )
 
@@ -646,12 +800,22 @@ def _manifest_entry(
     mode: str,
     label: str,
     request: ExportRequest,
+    subtitles: list[tuple[str, Path]] | None = None,
 ) -> dict[str, Any]:
     info: dict[str, Any] = {}
     try:
         info = probe_media(path)
     except Exception:
         pass
+    subtitle_entries: list[dict[str, Any]] = []
+    for fmt, subtitle_path in subtitles or []:
+        subtitle_entries.append(
+            {
+                "format": fmt,
+                "filename": subtitle_path.name,
+                "size": subtitle_path.stat().st_size if subtitle_path.exists() else 0,
+            }
+        )
     return {
         "id": f"exp_{uuid.uuid4().hex[:8]}",
         "filename": path.name,
@@ -666,6 +830,7 @@ def _manifest_entry(
         "label": label,
         "aspect": request.aspect,
         "transition": request.transition if mode == "merged" else None,
+        "subtitles": subtitle_entries,
         "created_at": now_iso(),
     }
 

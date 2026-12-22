@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Captions,
   Monitor,
@@ -10,6 +10,7 @@ import {
   SkipBack,
   SkipForward,
   Smartphone,
+  Youtube,
 } from "lucide-react";
 import { useElementSize } from "@/hooks/useElementSize";
 import { clamp, cn, formatClock, formatDuration } from "@/lib/format";
@@ -22,9 +23,91 @@ import type {
 } from "@/lib/types";
 import { CaptionOverlay } from "./CaptionOverlay";
 import { Timeline } from "./Timeline";
-import { SegmentedControl } from "./ui";
+import { SegmentedControl, Spinner } from "./ui";
 
 const MIN_CLIP_LENGTH = 0.5;
+
+interface YouTubePlayer {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  getCurrentTime: () => number;
+  destroy: () => void;
+}
+
+interface YouTubeEvent {
+  target: YouTubePlayer;
+  data?: number;
+}
+
+interface YouTubeNamespace {
+  Player: new (
+    element: HTMLElement,
+    options: {
+      videoId: string;
+      playerVars?: Record<string, string | number>;
+      events?: {
+        onReady?: (event: YouTubeEvent) => void;
+        onStateChange?: (event: YouTubeEvent) => void;
+        onError?: (event: YouTubeEvent) => void;
+      };
+    },
+  ) => YouTubePlayer;
+}
+
+declare global {
+  interface Window {
+    YT?: YouTubeNamespace;
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let youtubeApiPromise: Promise<YouTubeNamespace> | null = null;
+
+function loadYouTubeIframeApi(): Promise<YouTubeNamespace> {
+  if (typeof window === "undefined") {
+    return Promise.reject(new Error("YouTube player requires a browser."));
+  }
+  if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
+  if (youtubeApiPromise) return youtubeApiPromise;
+  youtubeApiPromise = new Promise<YouTubeNamespace>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      youtubeApiPromise = null;
+      reject(new Error("Timed out loading the YouTube player."));
+    }, 15000);
+    window.onYouTubeIframeAPIReady = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      if (window.YT && window.YT.Player) {
+        resolve(window.YT);
+      } else {
+        youtubeApiPromise = null;
+        reject(new Error("YouTube player did not initialize."));
+      }
+    };
+    const existing = document.getElementById("youtube-iframe-api") as HTMLScriptElement | null;
+    if (!existing) {
+      const script = document.createElement("script");
+      script.id = "youtube-iframe-api";
+      script.src = "https://www.youtube.com/iframe_api";
+      script.async = true;
+      script.onerror = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        youtubeApiPromise = null;
+        script.remove();
+        reject(new Error("Could not load the YouTube player script."));
+      };
+      document.head.appendChild(script);
+    }
+  });
+  return youtubeApiPromise;
+}
 
 function greatestCommonDivisor(a: number, b: number): number {
   let x = Math.abs(Math.round(a));
@@ -74,6 +157,8 @@ export interface PreviewProps {
   onSeek: (time: number) => void;
   onSelectClip: (clipId: string) => void;
   onTrimClip: (clipId: string, start: number, end: number) => Promise<boolean>;
+  /** When set, preview streams the embedded YouTube player instead of /video. */
+  youtubeId?: string | null;
 }
 
 export function Preview({
@@ -101,9 +186,15 @@ export function Preview({
   onSeek,
   onSelectClip,
   onTrimClip,
+  youtubeId = null,
 }: PreviewProps) {
   const [stageAreaRef, stageArea] = useElementSize<HTMLDivElement>();
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const useYouTube = Boolean(youtubeId);
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YouTubePlayer | null>(null);
+  const [ytReady, setYtReady] = useState(false);
+  const [ytError, setYtError] = useState<string | null>(null);
 
   // Latest values for the rAF clock loop and event handlers.
   const selectedClipRef = useRef(selectedClip);
@@ -129,16 +220,132 @@ export function Preview({
   const stageH = scale > 0 ? Math.max(1, Math.floor(outH * scale)) : 0;
   const measured = stageW > 0 && stageH > 0;
 
-  // Start / stop the rAF clock + video playback when `playing` flips.
+  // Create / destroy the embedded YouTube player when the video id changes.
   useEffect(() => {
+    if (!youtubeId) {
+      setYtReady(false);
+      setYtError(null);
+      return;
+    }
+    const container = ytContainerRef.current;
+    if (!container) return;
+    let cancelled = false;
+    let playerInstance: YouTubePlayer | null = null;
+    setYtReady(false);
+    setYtError(null);
+    ytPlayerRef.current = null;
+    container.innerHTML = "";
+    const mount = document.createElement("div");
+    container.appendChild(mount);
+
+    void loadYouTubeIframeApi()
+      .then((YT) => {
+        if (cancelled) return;
+        const player = new YT.Player(mount, {
+          videoId: youtubeId,
+          playerVars: {
+            autoplay: 0,
+            controls: 0,
+            disablekb: 1,
+            fs: 0,
+            iv_load_policy: 3,
+            modestbranding: 1,
+            playsinline: 1,
+            rel: 0,
+            origin: typeof window !== "undefined" ? window.location.origin : "http://localhost",
+          },
+          events: {
+            onReady: (event) => {
+              if (cancelled) return;
+              playerInstance = event.target;
+              ytPlayerRef.current = event.target;
+              const clip = selectedClipRef.current;
+              const now = timeRef.current;
+              const startAt = clip && (now < clip.start - 0.02 || now > clip.end + 0.02) ? clip.start : now;
+              try {
+                event.target.seekTo(Math.max(0, startAt), true);
+              } catch {
+                // Ignore seek failures while the embed is still buffering.
+              }
+              setYtReady(true);
+            },
+            onStateChange: (event) => {
+              if (cancelled) return;
+              if (event.data === 0) {
+                const clip = selectedClipRef.current;
+                onTimeChangeRef.current(clip ? clip.end : durationRef.current);
+                onPlayingChangeRef.current(false);
+              }
+            },
+            onError: () => {
+              if (!cancelled) setYtError("This video cannot be embedded by YouTube.");
+            },
+          },
+        });
+        playerInstance = player;
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setYtError(err instanceof Error ? err.message : "Could not load the YouTube player.");
+      });
+
+    return () => {
+      cancelled = true;
+      setYtReady(false);
+      try {
+        playerInstance?.destroy();
+      } catch {
+        // Ignore teardown errors.
+      }
+      ytPlayerRef.current = null;
+      container.innerHTML = "";
+    };
+  }, [youtubeId]);
+
+  // Start / stop the clock + playback when `playing` flips.
+  useEffect(() => {
+    const clip = selectedClipRef.current;
+    const now = timeRef.current;
+    if (useYouTube) {
+      const player = ytPlayerRef.current;
+      if (!player || !ytReady) return;
+      if (!playing) {
+        try {
+          player.pauseVideo();
+        } catch {
+          // Ignore.
+        }
+        return;
+      }
+      if (clip && (now < clip.start - 0.02 || now >= clip.end - 0.05)) {
+        const startAt = clamp(clip.start, 0, Math.max(0, durationRef.current));
+        try {
+          player.seekTo(startAt, true);
+        } catch {
+          // Ignore.
+        }
+        onTimeChangeRef.current(startAt);
+      } else if (!clip && now >= durationRef.current - 0.05) {
+        try {
+          player.seekTo(0, true);
+        } catch {
+          // Ignore.
+        }
+        onTimeChangeRef.current(0);
+      }
+      try {
+        player.playVideo();
+      } catch {
+        onPlayingChangeRef.current(false);
+      }
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
     if (!playing) {
       video.pause();
       return;
     }
-    const clip = selectedClipRef.current;
-    const now = timeRef.current;
     if (clip && (now < clip.start - 0.02 || now >= clip.end - 0.05)) {
       const startAt = clamp(clip.start, 0, Math.max(0, durationRef.current));
       try {
@@ -161,37 +368,65 @@ export function Preview({
         onPlayingChangeRef.current(false);
       });
     }
-  }, [playing]);
+  }, [playing, useYouTube, ytReady]);
 
-  // While playing, mirror video.currentTime and stop at the selected clip end.
+  // While playing, mirror the player clock and stop at the selected clip end.
   useEffect(() => {
     if (!playing) return;
+    if (useYouTube && !ytReady) return;
     let cancelled = false;
     let raf = 0;
     const tick = () => {
       if (cancelled) return;
-      const video = videoRef.current;
-      if (!video) return;
       const clip = selectedClipRef.current;
       const limit = clip ? clip.end : durationRef.current;
-      const t = video.currentTime;
-      if (clip && t >= limit - 0.02) {
-        video.pause();
+      let t = 0;
+      if (useYouTube) {
+        const player = ytPlayerRef.current;
+        if (!player) return;
         try {
-          if (Number.isFinite(video.duration) && video.duration > 0) {
-            video.currentTime = Math.min(limit, video.duration);
-          }
+          t = player.getCurrentTime();
         } catch {
-          // Ignore.
+          raf = requestAnimationFrame(tick);
+          return;
         }
-        onTimeChangeRef.current(limit);
-        onPlayingChangeRef.current(false);
-        return;
-      }
-      if (!clip && video.ended) {
-        onTimeChangeRef.current(Math.min(t, durationRef.current));
-        onPlayingChangeRef.current(false);
-        return;
+        if (!Number.isFinite(t)) {
+          raf = requestAnimationFrame(tick);
+          return;
+        }
+        if (limit > 0 && t >= limit - 0.03) {
+          try {
+            player.pauseVideo();
+            player.seekTo(limit, true);
+          } catch {
+            // Ignore.
+          }
+          onTimeChangeRef.current(limit);
+          onPlayingChangeRef.current(false);
+          return;
+        }
+      } else {
+        const video = videoRef.current;
+        if (!video) return;
+        t = video.currentTime;
+        if (clip && t >= limit - 0.02) {
+          video.pause();
+          try {
+            if (Number.isFinite(video.duration) && video.duration > 0) {
+              video.currentTime = Math.min(limit, video.duration);
+            }
+          } catch {
+            // Ignore.
+          }
+          onTimeChangeRef.current(limit);
+          onPlayingChangeRef.current(false);
+          return;
+        }
+        if (!clip && video.ended) {
+          onTimeChangeRef.current(Math.min(t, durationRef.current));
+          onPlayingChangeRef.current(false);
+          return;
+        }
       }
       onTimeChangeRef.current(t);
       raf = requestAnimationFrame(tick);
@@ -201,10 +436,23 @@ export function Preview({
       cancelled = true;
       cancelAnimationFrame(raf);
     };
-  }, [playing]);
+  }, [playing, useYouTube, ytReady]);
 
   // Follow external clock changes (timeline clicks, trim buttons, skip).
   useEffect(() => {
+    if (useYouTube) {
+      const player = ytPlayerRef.current;
+      if (!player || !ytReady) return;
+      try {
+        const playerTime = player.getCurrentTime();
+        if (Number.isFinite(playerTime) && Math.abs(playerTime - currentTime) > 0.35) {
+          player.seekTo(clamp(currentTime, 0, Math.max(0, duration)), true);
+        }
+      } catch {
+        // Ignore seek failures.
+      }
+      return;
+    }
     const video = videoRef.current;
     if (!video || video.readyState < 1) return;
     if (Math.abs(video.currentTime - currentTime) > 0.12) {
@@ -214,23 +462,34 @@ export function Preview({
         // Ignore seek failures.
       }
     }
-  }, [currentTime, duration]);
+  }, [currentTime, duration, useYouTube, ytReady]);
 
   const seekTo = useCallback(
     (time: number) => {
       const target = clamp(time, 0, Math.max(0, durationRef.current));
-      const video = videoRef.current;
-      if (video && video.readyState >= 1) {
-        try {
-          const max = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : target;
-          video.currentTime = clamp(target, 0, max);
-        } catch {
-          // Ignore.
+      if (useYouTube) {
+        const player = ytPlayerRef.current;
+        if (player && ytReady) {
+          try {
+            player.seekTo(target, true);
+          } catch {
+            // Ignore.
+          }
+        }
+      } else {
+        const video = videoRef.current;
+        if (video && video.readyState >= 1) {
+          try {
+            const max = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : target;
+            video.currentTime = clamp(target, 0, max);
+          } catch {
+            // Ignore.
+          }
         }
       }
       onTimeChangeRef.current(target);
     },
-    [],
+    [useYouTube, ytReady],
   );
 
   const togglePlayback = useCallback(() => {
@@ -346,48 +605,94 @@ export function Preview({
             )}
 
             <div
-              className="absolute inset-0 cursor-pointer"
+              className="absolute inset-0 cursor-pointer overflow-hidden"
               onClick={togglePlayback}
               role="presentation"
             >
-              <video
-                ref={videoRef}
-                src={`/api/projects/${projectId}/video`}
-                poster={thumbnail || undefined}
-                preload="auto"
-                playsInline
-                className={cn(
-                  "absolute inset-0 h-full w-full",
-                  vertical && verticalFill === "crop"
-                    ? "object-cover"
-                    : "object-contain",
-                  blurred && "drop-shadow-[0_12px_50px_rgba(0,0,0,0.65)]",
-                )}
-                onLoadedMetadata={(event) => {
-                  const video = event.currentTarget;
-                  const target = clamp(
-                    timeRef.current,
-                    0,
-                    Number.isFinite(video.duration) && video.duration > 0
-                      ? video.duration
-                      : Math.max(0, durationRef.current),
-                  );
-                  if (Math.abs(video.currentTime - target) > 0.05) {
-                    try {
-                      video.currentTime = target;
-                    } catch {
-                      // Ignore.
+              {useYouTube ? (
+                <>
+                  <div
+                    ref={ytContainerRef}
+                    className={cn(
+                      "absolute [&_iframe]:pointer-events-none [&_iframe]:absolute [&_iframe]:inset-0 [&_iframe]:h-full [&_iframe]:w-full",
+                      vertical && verticalFill === "crop"
+                        ? "left-1/2 top-0 h-full -translate-x-1/2"
+                        : "inset-0",
+                    )}
+                    style={
+                      vertical && verticalFill === "crop"
+                        ? {
+                            width: `${Math.max(
+                              100,
+                              (srcW / Math.max(1, srcH)) / (outW / Math.max(1, outH)) * 100,
+                            )}%`,
+                          }
+                        : undefined
                     }
-                  }
-                }}
-                onEnded={() => {
-                  onPlayingChangeRef.current(false);
-                  onTimeChangeRef.current(durationRef.current);
-                }}
-                onError={() => {
-                  onPlayingChangeRef.current(false);
-                }}
-              />
+                    aria-label="YouTube clip preview"
+                  />
+                  {!ytReady && !ytError && (
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-ink-900/80 text-xs text-slate-300">
+                      <Spinner className="h-5 w-5" />
+                      Loading YouTube preview…
+                    </div>
+                  )}
+                  {ytError && (
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-ink-900/90 p-4 text-center text-xs text-amber-200">
+                      <Youtube className="h-6 w-6 text-rose-400" />
+                      <span>{ytError}</span>
+                      <a
+                        href={`https://www.youtube.com/watch?v=${encodeURIComponent(youtubeId ?? "")}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="pointer-events-auto text-accent-soft underline"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        Open on YouTube
+                      </a>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <video
+                  ref={videoRef}
+                  src={`/api/projects/${projectId}/video`}
+                  poster={thumbnail || undefined}
+                  preload="auto"
+                  playsInline
+                  className={cn(
+                    "absolute inset-0 h-full w-full",
+                    vertical && verticalFill === "crop"
+                      ? "object-cover"
+                      : "object-contain",
+                    blurred && "drop-shadow-[0_12px_50px_rgba(0,0,0,0.65)]",
+                  )}
+                  onLoadedMetadata={(event) => {
+                    const video = event.currentTarget;
+                    const target = clamp(
+                      timeRef.current,
+                      0,
+                      Number.isFinite(video.duration) && video.duration > 0
+                        ? video.duration
+                        : Math.max(0, durationRef.current),
+                    );
+                    if (Math.abs(video.currentTime - target) > 0.05) {
+                      try {
+                        video.currentTime = target;
+                      } catch {
+                        // Ignore.
+                      }
+                    }
+                  }}
+                  onEnded={() => {
+                    onPlayingChangeRef.current(false);
+                    onTimeChangeRef.current(durationRef.current);
+                  }}
+                  onError={() => {
+                    onPlayingChangeRef.current(false);
+                  }}
+                />
+              )}
             </div>
 
             {/* top-left clip badge */}

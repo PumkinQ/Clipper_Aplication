@@ -78,7 +78,12 @@ export default function HomePage() {
         );
         if (!mountedRef.current || epoch !== epochRef.current) return;
         if (final.status === "completed") {
-          push("success", "Video is ready — opening the editor.");
+          push(
+            "success",
+            accepted.job.type === "youtube_analyze"
+              ? "Moments mapped — opening the Timeline Editor."
+              : "Video is ready — opening the editor.",
+          );
           setImportJob(null);
           router.push(`/editor/${accepted.project_id}`);
         } else {
@@ -122,6 +127,7 @@ export default function HomePage() {
 
   const importRunning =
     !!importJob && (importJob.job.status === "queued" || importJob.job.status === "running");
+  const youtubeAnalyzeJob = importJob?.job.type === "youtube_analyze";
 
   return (
     <div className="relative min-h-screen overflow-x-hidden">
@@ -161,9 +167,10 @@ export default function HomePage() {
               </span>
             </h1>
             <p className="mt-4 max-w-xl text-sm leading-relaxed text-slate-400 sm:text-[15px]">
-              Paste a YouTube link, drop a file or point to a video on disk. Clipper finds the loudest and
-              most replayed moments, transcribes them with faster-whisper and renders captioned landscape or
-              vertical clips with FFmpeg.
+              Paste a YouTube link, drop a file or point to a video on disk. For YouTube, Clipper maps the
+              loudest and most replayed moments from metadata + low-bitrate audio first — then downloads only
+              the clip ranges you keep, transcribes them with faster-whisper and renders captioned landscape
+              or vertical clips with FFmpeg.
             </p>
             <div className="mt-5 flex flex-wrap gap-2">
               <span className="chip">
@@ -199,7 +206,9 @@ export default function HomePage() {
                 <div className="flex items-center gap-2.5">
                   <Spinner className="h-4 w-4 text-accent-soft" />
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-semibold text-white">Preparing your video…</div>
+                    <div className="text-sm font-semibold text-white">
+                      {youtubeAnalyzeJob ? "Mapping highlight moments…" : "Preparing your video…"}
+                    </div>
                     <div className="truncate text-xs text-slate-400">
                       {importJob.job.message || "Working on it"}
                     </div>
@@ -210,8 +219,9 @@ export default function HomePage() {
                 </div>
                 <ProgressBar value={importJob.job.progress || 0} />
                 <p className="text-[11px] text-slate-500">
-                  Downloading, probing, extracting audio and building the waveform. You can keep this tab
-                  open — the editor will load automatically when it&apos;s done.
+                  {youtubeAnalyzeJob
+                    ? "Fetching metadata + Most Replayed heatmap, downloading only low-bitrate audio to detect spikes and build the waveform. The full video is never downloaded — the Timeline Editor opens as soon as moments are mapped."
+                    : "Probing the video, extracting audio, building the waveform and mapping highlights. You can keep this tab open — the editor will load automatically when it's done."}
                 </p>
               </div>
             ) : (

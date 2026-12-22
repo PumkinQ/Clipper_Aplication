@@ -7,37 +7,239 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from config import load_config
+from config import BACKEND_DIR, CONFIG_PATH, load_config
 
 
 class MediaToolError(RuntimeError):
     """Raised when a media tool is missing or exits with a non-zero code."""
 
 
-def _candidate_paths(name: str) -> list[str]:
+_PATH_CACHE_LOCK = threading.Lock()
+_PATH_CACHE: dict[str, Any] = {"at": 0.0, "dirs": []}
+_PATH_CACHE_TTL = 10.0
+_IMAGEIO_LOCK = threading.Lock()
+
+_TOOL_KEYS = {
+    "ffmpeg": ("FFMPEG_PATH", "ffmpeg_path"),
+    "ffprobe": ("FFPROBE_PATH", "ffprobe_path"),
+    "yt-dlp": ("YTDLP_PATH", "ytdlp_path"),
+    "ytdlp": ("YTDLP_PATH", "ytdlp_path"),
+}
+
+
+def _expand(path_value: str) -> str:
+    """Expand ~ and Windows %VAR% references in a user-supplied path."""
+    text = (path_value or "").strip().strip('"')
+    if not text:
+        return ""
+    text = os.path.expandvars(text)
+    try:
+        return str(Path(text).expanduser())
+    except (OSError, ValueError):
+        return text
+
+
+def _windows_registry_path_entries() -> list[str]:
+    """Read the Machine + User Path values directly from the Windows registry.
+
+    Electron/VBS launchers (and some schedulers) can start with a reduced
+    ``process.env.PATH``; reading both registry hives guarantees that ordinary
+    FFmpeg/ffprobe installs are still discoverable by the Python backend.
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import winreg  # type: ignore
+    except Exception:
+        return []
+    entries: list[str] = []
+    try:
+        hklm = winreg.HKEY_LOCAL_MACHINE
+        hkcu = winreg.HKEY_CURRENT_USER
+    except Exception:
+        return []
+    locations = [
+        (hklm, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (hkcu, r"Environment"),
+    ]
+    for root, subkey in locations:
+        try:
+            with winreg.OpenKey(root, subkey) as key:
+                value, _kind = winreg.QueryValueEx(key, "Path")
+                if isinstance(value, str) and value.strip():
+                    for part in value.split(";"):
+                        part = _expand(part)
+                        if part and os.path.isdir(part):
+                            entries.append(part)
+        except Exception:
+            continue
+    return entries
+
+
+def _search_path_dirs() -> list[str]:
+    """Directory list used for binary lookup (process PATH + Windows registry)."""
+    now = time.time()
+    with _PATH_CACHE_LOCK:
+        if now - float(_PATH_CACHE["at"]) < _PATH_CACHE_TTL and _PATH_CACHE["dirs"]:
+            return list(_PATH_CACHE["dirs"])
+    raw_parts: list[str] = []
+    env_path = os.environ.get("PATH") or os.environ.get("Path") or ""
+    raw_parts.extend(env_path.split(os.pathsep))
+    raw_parts.extend(_windows_registry_path_entries())
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for part in raw_parts:
+        part = _expand(part)
+        if not part:
+            continue
+        key = part.lower() if os.name == "nt" else part
+        if key in seen:
+            continue
+        seen.add(key)
+        dirs.append(part)
+    with _PATH_CACHE_LOCK:
+        _PATH_CACHE["at"] = now
+        _PATH_CACHE["dirs"] = dirs
+    return dirs
+
+
+def _which_in_dirs(name: str, exe: str) -> str | None:
+    """Search explicit directories (case-insensitive on Windows)."""
+    for directory in _search_path_dirs():
+        try:
+            candidate = Path(directory) / exe
+        except (OSError, ValueError):
+            continue
+        if os.name == "nt":
+            try:
+                if candidate.is_file():
+                    return str(candidate)
+            except OSError:
+                continue
+        else:
+            if candidate.is_file():
+                return str(candidate)
+    # Fallback: shutil.which with the merged PATH for PATHEXT handling on Windows.
+    merged = os.pathsep.join(_search_path_dirs())
+    try:
+        found = shutil.which(name, path=merged)
+    except Exception:
+        found = None
+    if found:
+        return found
+    return None
+
+
+def _imageio_ffmpeg_binary() -> str | None:
+    """Return the FFmpeg executable bundled with ``imageio-ffmpeg`` if installed."""
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return str(Path(exe))
+    except Exception:
+        return None
+    return None
+
+
+def _stable_imageio_ffmpeg(binary: str, exe: str) -> str | None:
+    """Expose imageio's versioned FFmpeg as a standard ``ffmpeg(.exe)`` name.
+
+    ``imageio-ffmpeg`` ships binaries such as ``ffmpeg-win-x86_64-v7.1.exe``.
+    yt-dlp looks for a file literally named ``ffmpeg``/``ffmpeg.exe`` inside a
+    ``ffmpeg_location`` directory, so hard-link (or copy) it once into the
+    writable data ``bin`` folder and return that stable path.
+    """
+    source = Path(binary)
+    if source.name.lower() == exe.lower():
+        return str(source)
+    bin_dir = CONFIG_PATH.parent / "bin"
+    target = bin_dir / exe
+    if not target.is_file():
+        with _IMAGEIO_LOCK:
+            try:
+                if not target.is_file():
+                    bin_dir.mkdir(parents=True, exist_ok=True)
+                    tmp = bin_dir / f"{exe}.tmp"
+                    if tmp.exists():
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+                    try:
+                        os.link(source, tmp)
+                    except OSError:
+                        shutil.copy2(source, tmp)
+                    os.replace(tmp, target)
+            except OSError:
+                # Keep using imageio's versioned path when hard-link/copy fails.
+                return str(source)
+    try:
+        if target.is_file() and target.stat().st_size == source.stat().st_size:
+            return str(target)
+    except OSError:
+        pass
+    return str(target) if target.is_file() else str(source)
+
+
+def _resolve_supplied_path(candidate: str, exe: str) -> str | None:
+    """Resolve an env/config value that may point to an executable or a directory."""
+    expanded = _expand(candidate)
+    if not expanded:
+        return None
+    path = Path(expanded)
+    try:
+        if path.is_dir():
+            for name in (exe, exe.replace(".exe", "")):
+                nested = path / name
+                if nested.is_file():
+                    return str(nested)
+            return None
+        if path.is_file():
+            return str(path)
+    except OSError:
+        return None
+    return None
+
+
+def _candidate_paths(name: str, exe: str) -> list[str]:
     """Well-known install locations (mostly useful on Windows)."""
-    exe = f"{name}.exe" if os.name == "nt" else name
     candidates: list[str] = []
 
-    env_value = os.environ.get(f"{name.upper()}_PATH")
+    env_key, config_key = _TOOL_KEYS.get(name, (f"{name.upper().replace('-', '')}_PATH", f"{name.replace('-', '')}_path"))
+    env_value = os.environ.get(env_key) or os.environ.get(env_key.lower())
     if env_value:
-        candidates.append(env_value)
+        resolved = _resolve_supplied_path(env_value, exe)
+        if resolved:
+            candidates.append(resolved)
 
     config = load_config()
-    configured = getattr(config, f"{name}_path", "")
+    configured = getattr(config, config_key, "") if config_key else ""
     if configured:
-        candidates.append(configured)
+        resolved = _resolve_supplied_path(configured, exe)
+        if resolved:
+            candidates.append(resolved)
 
     local_app_data = os.environ.get("LOCALAPPDATA", "")
     home = str(Path.home())
+    program_data = os.environ.get("ProgramData", r"C:\ProgramData")
+    winget_packages = os.path.join(local_app_data, "Microsoft", "WinGet", "Packages")
     candidates.extend(
         [
+            os.path.join(BACKEND_DIR, "bin", exe),
+            os.path.join(BACKEND_DIR, "bin", name),
+            os.path.join(str(CONFIG_PATH.parent), "bin", exe),
+            os.path.join(str(CONFIG_PATH.parent), "bin", name),
             os.path.join(local_app_data, "Microsoft", "WinGet", "Links", exe),
             os.path.join(home, "scoop", "shims", exe),
             os.path.join(local_app_data, "Programs", "ffmpeg", "bin", exe),
+            os.path.join(program_data, "chocolatey", "bin", exe),
             rf"C:\ffmpeg\bin\{exe}",
             rf"C:\Program Files\ffmpeg\bin\{exe}",
             f"/usr/bin/{name}",
@@ -45,19 +247,84 @@ def _candidate_paths(name: str) -> list[str]:
             f"/opt/homebrew/bin/{name}",
         ]
     )
+    # Winget Gyan.FFmpeg stores binaries under Packages\<id>\...\bin.
+    try:
+        if winget_packages and os.path.isdir(winget_packages):
+            for root, dirs, files in os.walk(winget_packages):
+                depth = root[len(winget_packages) :].count(os.sep)
+                if depth > 5:
+                    dirs[:] = []
+                    continue
+                if exe in files:
+                    candidates.append(os.path.join(root, exe))
+                    break
+    except OSError:
+        pass
     return [c for c in candidates if c]
 
 
 def find_binary(name: str) -> str | None:
-    """Locate ffmpeg/ffprobe from env, config, PATH or common install dirs."""
-    which = shutil.which(name)
-    if which:
-        return which
-    for candidate in _candidate_paths(name):
-        path = Path(candidate).expanduser()
-        if path.is_file():
-            return str(path)
+    """Locate ffmpeg/ffprobe/yt-dlp from explicit paths, PATH or common installs.
+
+    Search order:
+    1. ``<TOOL>_PATH`` environment variable / ``config.json`` override
+    2. bundled & common install folders (``backend/bin``, WinGet, Scoop, Chocolatey, ``C:\\ffmpeg\\bin``, ...)
+    3. merged PATH (process PATH + Windows Machine/User registry PATH)
+    4. ``imageio-ffmpeg`` fallback (plus a sibling ffprobe when present)
+    """
+    exe = f"{name}.exe" if os.name == "nt" else name
+    for candidate in _candidate_paths(name, exe):
+        path = Path(candidate)
+        try:
+            if path.is_file():
+                return str(path)
+        except OSError:
+            continue
+
+    found = _which_in_dirs(name, exe)
+    if found:
+        return found
+
+    # If ffmpeg was found through an env/config directory that also contains
+    # ffprobe, our candidate/which pass already covered it. For ffprobe, also
+    # check next to a resolved ffmpeg (covers custom installs / imageio dirs).
+    if name == "ffprobe":
+        ffmpeg = find_binary("ffmpeg")
+        if ffmpeg:
+            sibling = Path(ffmpeg).with_name(exe)
+            try:
+                if sibling.is_file():
+                    return str(sibling)
+            except OSError:
+                pass
+
+    if name == "ffmpeg":
+        bundled = _imageio_ffmpeg_binary()
+        if bundled:
+            return _stable_imageio_ffmpeg(bundled, exe)
+
     return None
+
+
+def ffmpeg_location_dir() -> str | None:
+    """Directory containing the resolved ffmpeg (or ffprobe) executable."""
+    for name in ("ffmpeg", "ffprobe"):
+        path = find_binary(name)
+        if path:
+            return str(Path(path).parent)
+    return None
+
+
+def require_ffmpeg_dir() -> str:
+    """Return the directory passed to yt-dlp's ``ffmpeg_location`` option."""
+    directory = ffmpeg_location_dir()
+    if not directory:
+        raise MediaToolError(
+            "ffmpeg was not found. Install FFmpeg and make sure 'ffmpeg' is on PATH, "
+            "or set FFMPEG_PATH / backend settings. You can also drop ffmpeg.exe and "
+            "ffprobe.exe into backend/bin or install the imageio-ffmpeg Python package."
+        )
+    return directory
 
 
 def require_binary(name: str) -> str:
@@ -65,7 +332,9 @@ def require_binary(name: str) -> str:
     if not path:
         raise MediaToolError(
             f"{name} was not found. Install FFmpeg and make sure '{name}' is on PATH, "
-            f"or set the {name.upper()}_PATH environment variable / backend settings."
+            f"or set the {name.upper().replace('-', '')}_PATH environment variable / backend settings. "
+            "Common folders (WinGet, Scoop, Chocolatey, C:\\ffmpeg\\bin, backend/bin) "
+            "and the imageio-ffmpeg fallback are checked automatically."
         )
     return path
 
@@ -109,9 +378,79 @@ def _tail(text: str, limit: int = 1200) -> str:
     return text[-limit:]
 
 
+def _ffmpeg_probe_json(path: str | Path) -> dict[str, Any]:
+    """Best-effort ffprobe-compatible JSON built from ``ffmpeg -i`` output.
+
+    Used when ``imageio-ffmpeg`` supplies FFmpeg but no ``ffprobe`` binary is
+    installed.  FFmpeg prints duration, codec, resolution and frame rate on
+    stderr while probing an input, which is enough for ``probe_media``.
+    """
+    ffmpeg = get_ffmpeg()
+    proc = run_command([ffmpeg, "-hide_banner", "-i", str(path)], timeout=120)
+    text = f"{proc.stderr}\n{proc.stdout}"
+    if "Input #" not in text:
+        raise MediaToolError(f"FFmpeg could not probe {path}: {_tail(text)}")
+
+    fmt: dict[str, Any] = {"format_name": None, "duration": None, "bit_rate": None}
+    streams: list[dict[str, Any]] = []
+
+    input_match = re.search(r"Input #\d+,\s*(.+?),\s*from\s+'", text)
+    if input_match:
+        fmt["format_name"] = input_match.group(1).strip()
+    duration_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    if duration_match:
+        hours, minutes, seconds = duration_match.groups()
+        fmt["duration"] = str(int(hours) * 3600 + int(minutes) * 60 + float(seconds))
+    bitrate_match = re.search(r"Duration:[^\n]*?bitrate:\s*(\d+)\s*kb/s", text)
+    if bitrate_match:
+        fmt["bit_rate"] = str(int(bitrate_match.group(1)) * 1000)
+    try:
+        fmt["size"] = str(os.path.getsize(path))
+    except OSError:
+        fmt["size"] = None
+
+    rotation_match = re.search(r"\brotate\s*:\s*(-?\d+)", text)
+    if not rotation_match:
+        rotation_match = re.search(r"rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees", text)
+
+    stream_re = re.compile(
+        r"Stream #\d+:(\d+)(?:\[[0-9a-fx]+\])?(?:\([a-z0-9_]+\))?:\s*"
+        r"(Video|Audio|Subtitle|Data|Attachment):\s*([^\n]+)",
+        re.IGNORECASE,
+    )
+    for match in stream_re.finditer(text):
+        kind = match.group(2).lower()
+        rest = match.group(3)
+        codec_match = re.match(r"([A-Za-z0-9_]+)", rest.strip())
+        stream: dict[str, Any] = {
+            "index": int(match.group(1)),
+            "codec_type": kind,
+            "codec_name": codec_match.group(1) if codec_match else None,
+        }
+        if kind == "video":
+            size_match = re.search(r"(?<![0-9A-Za-z])(\d{2,})x(\d{2,})(?![0-9A-Za-z])", rest)
+            if size_match:
+                stream["width"] = int(size_match.group(1))
+                stream["height"] = int(size_match.group(2))
+            fps_match = re.search(r"(\d+(?:\.\d+)?)\s*fps", rest) or re.search(
+                r"(\d+(?:\.\d+)?)\s*tbr", rest
+            )
+            if fps_match:
+                fps = fps_match.group(1)
+                stream["avg_frame_rate"] = fps
+                stream["r_frame_rate"] = fps
+            if rotation_match:
+                stream["tags"] = {"rotate": rotation_match.group(1)}
+        streams.append(stream)
+
+    return {"format": fmt, "streams": streams}
+
+
 def ffprobe_json(path: str | Path) -> dict[str, Any]:
-    """Return raw ffprobe JSON for a media file."""
-    ffprobe = get_ffprobe()
+    """Return raw ffprobe JSON for a media file (FFmpeg fallback when needed)."""
+    ffprobe = find_binary("ffprobe")
+    if not ffprobe:
+        return _ffmpeg_probe_json(path)
     proc = run_command(
         [
             ffprobe,

@@ -9,22 +9,27 @@ Everything runs locally on your machine: a **FastAPI** backend does the download
 ## Features
 
 - **Three ways to add a video**
-  - **YouTube / VOD URLs** via `yt-dlp` (best MP4 up to 1080p), with a preview of title, channel, duration and the YouTube *Most replayed* heatmap. Share links (`youtu.be/...`, `/live/...`, `/shorts/...`) are normalized to canonical watch URLs; active live streams are rejected with a clear message — use the finished replay/VOD URL.
+  - **YouTube / VOD URLs** via `yt-dlp`, using an **analyze-first** flow: enter a URL and run **Analyze & map moments** to fetch metadata + the YouTube *Most replayed* heatmap and download only the low-bitrate audio for spike detection and the waveform. Share links (`youtu.be/...`, `/live/...`, `/shorts/...`) are normalized to canonical watch URLs; active live streams are rejected with a clear message — use the finished replay/VOD URL. **Preview** still shows title, channel, duration and the heatmap without downloading anything.
   - **File upload** into the local workspace.
   - **Local path** referenced in place (your original file is never copied or modified). In the desktop app a native **Browse Video File…** picker fills the exact path.
+- **Analyze-first YouTube workflow** — multi-hour videos are never downloaded upfront:
+  1. **Analyze & map moments** opens the Timeline Editor immediately after audio analysis, with mapped highlight clips ready to select and trim.
+  2. The editor previews moments using the embedded YouTube player with `wavesurfer.js` (and a full-video `<video>` preview for local/uploaded files), so you choose clips before any full-quality download.
+  3. **Export selected clips** downloads only the selected time ranges with `yt-dlp` section downloading (`--download-sections` / `--force-keyframes-at-cuts`, with an explicit `--ffmpeg-location`), then renders them. The `sections saved` counter in the editor shows which clips are already on disk; exporting a clip that has no section yet triggers its range download automatically (the Export dialog shows a download phase before rendering). Trimming or adding a clip re-downloads only the missing range.
 - **Highlight detection** combining audio energy spikes with an optional YouTube heatmap — sensitivity, pre/post padding, minimum duration, minimum gap and max clips are adjustable; re-detect at any time.
 - **Clip editing** — include/exclude clips, rename, trim with time inputs or *Start here / End here* buttons, drag clip edges on the waveform, and add custom clips from free gaps in the source.
-- **Word-level captions** with faster-whisper (tiny / base / small / medium, language auto-detect or forced, optional voice activity detection). Captions are editable line-by-line with start/end times; changes re-sync word highlight timings.
+- **Word-level captions** with faster-whisper (tiny / base / small / medium, language auto-detect or forced, optional voice activity detection). Transcription runs strictly on the selected clip/section windows (never the full video). Captions are editable line-by-line with start/end times; changes re-sync word highlight timings.
 - **Live caption preview** that mirrors the backend ASS chunking (words per line, active-word highlighting, font, size, colors, outline, shadow, position, uppercase, bold, margin).
 - **wavesurfer.js timeline** with precomputed peaks, clip regions, focus-clip / full-video zoom and direct seeking.
 - **FFmpeg renderer**
   - Individual MP4 per clip or one merged compilation.
   - Original aspect ratio or vertical 9:16 with **center crop** or **blurred background** fill.
   - Fade in / fade out and merged-compilation transitions: hard cut, fade, dissolve, wipe left/right, slide up, zoom in and pixelize.
-  - Burned-in `.ass` subtitles using custom fonts dropped into `backend/fonts/`.
+  - Burned-in `.ass` subtitles using custom fonts dropped into `backend/fonts/`, or clean video with a separate subtitle file.
+  - Downloadable **`.srt`** (plain subtitles) and **`.ass`** (custom font + word-highlight animations) files, clip-timed or shifted to the merged compilation timeline. Subtitle files can be downloaded directly from the **Caption Editor** (`.SRT` / `.ASS` buttons), from the **Export** dialog for the included clips, from each export history entry (sidecars written next to each rendered video), or via `POST /api/projects/{id}/subtitles`.
   - CPU (`libx264`) or NVIDIA GPU (`h264_nvenc` + CUDA Whisper) with automatic fallback to CPU.
-- **Native desktop app (Windows)** — Electron splash screen, auto-started FastAPI backend and embedded Next.js UI, native file picker, log viewer on startup failure and automatic process-tree shutdown. Also buildable as a portable `.exe` or installer.
-- **Export history** with download links, metadata, open-folder shortcut and file deletion.
+- **Native desktop app (Windows)** — Electron splash screen, auto-started FastAPI backend and embedded Next.js UI, native file picker, log viewer on startup failure and automatic process-tree shutdown. Electron passes the full merged Machine + User `PATH` to the Python backend so system-installed FFmpeg/ffprobe is found even when launched from a VBS/shortcut. Also buildable as a portable `.exe` or installer.
+- **Export history** with download links, sidecar subtitle download buttons, metadata, open-folder shortcut and file deletion (deleting an export removes its sidecars too).
 - **Hardware toggle** (Auto / CPU / CUDA) in the UI with live status in the system bar, persisted in `backend/config.json`.
 
 ---
@@ -36,11 +41,11 @@ Everything runs locally on your machine: a **FastAPI** backend does the download
 | OS | Windows 10/11 (desktop app + one-click `start.bat`); macOS/Linux work with the manual setup |
 | Python | 3.10 or newer (tested on 3.11) with `backend/requirements.txt` installed |
 | Node.js | 20 LTS or newer (tested on 22) with npm — needed for the source launchers/dev builds (a packaged installer bundles Electron and the standalone UI) |
-| FFmpeg | `ffmpeg` **and** `ffprobe` with `libx264`, `aac`, the `ass` filter and `xfade` (standard full builds include all of these) |
+| FFmpeg | Recommended: a full `ffmpeg`/`ffprobe` build with `libx264`, `aac`, the `ass` filter and `xfade` (standard full builds include all of these). If no system FFmpeg is found, the `imageio-ffmpeg` package installed via `backend/requirements.txt` supplies `ffmpeg`; `ffprobe` metadata is then read through `ffmpeg -i`. |
 | GPU (optional) | NVIDIA GPU + recent driver for CUDA Whisper and `h264_nvenc`; the app runs fully on CPU without one |
 | Disk / network | A few hundred MB for faster-whisper models on first transcription; internet access for YouTube downloads and model downloads |
 
-FFmpeg is **not** bundled — see [FFmpeg setup](#ffmpeg-setup).
+FFmpeg is **not** bundled by the installer — see [FFmpeg setup](#ffmpeg-setup). The `imageio-ffmpeg` fallback provides basic FFmpeg rendering/probing, but full system FFmpeg is still recommended for `ffprobe`, `h264_nvenc`, `xfade` and `ass` filters.
 
 ---
 
@@ -85,13 +90,20 @@ Artifacts written to `dist/`:
 - `dist/Clipper-Aplication-0.3.0-portable.exe` — single-file portable app.
 - `dist/Clipper-Aplication-Setup-0.3.0.exe` — NSIS installer with Start Menu/Desktop shortcuts.
 
-Packaged builds bundle the backend source and the standalone frontend, but still use your installed **Python + `backend/requirements.txt`** and **FFmpeg**. User data (config, workspace, exports, models, fonts, logs) is stored under **`%APPDATA%\Clipper Aplication\backend\`**, with logs at `%APPDATA%\Clipper Aplication\backend\logs\app.log`.
+Packaged builds bundle the backend source and the standalone frontend, but still use your installed **Python + `backend/requirements.txt`** and **FFmpeg** (or the `imageio-ffmpeg` fallback). User data (config, workspace, exports, models, fonts, logs) is stored under **`%APPDATA%\Clipper Aplication\backend\`**, with logs at `%APPDATA%\Clipper Aplication\backend\logs\app.log`.
 
-### YouTube preview fixes
+### Desktop environment and downloads
+
+- When spawning the Python backend, Electron builds a complete Windows `PATH` from the current process, the Machine environment (`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`) and the User environment (`HKCU\Environment`) and passes it as both `PATH` and `Path`. This fixes green **FFmpeg** / **ffprobe** badges when the app is started from a VBS/shortcut that has a truncated environment.
+- Downloads (MP4, `.srt`, `.ass`) use Electron's normal save dialog and save to the location you choose. Set **`CLIPPER_DOWNLOAD_DIR`** to a folder path to auto-save downloads there instead (useful for managed installs and automated tests). Downloads are logged in the desktop log.
+
+### YouTube preview and analyze-first flow
 
 - Metadata preview runs `yt-dlp` in a worker thread (`asyncio.to_thread`) with a hard 55 s timeout, so a slow lookup never blocks the rest of the API.
 - The Next.js proxy timeout is raised to 180 s and the client uses longer timeouts (75 s preview, 60 s download start) with distinct messages for network failures, timeouts and real backend/YouTube errors. Preview detail errors (unsupported URL, active live stream, bot check) are shown exactly as returned.
-- `youtube.com/live/<id>`, `/shorts/<id>`, `/embed/<id>`, `/v/<id>` and `youtu.be/<id>` links are normalized to `https://www.youtube.com/watch?v=<id>` (preserving `t`), and metadata is extracted with `skip_download` — no video is downloaded until you create the project.
+- `youtube.com/live/<id>`, `/shorts/<id>`, `/embed/<id>`, `/v/<id>` and `youtu.be/<id>` links are normalized to `https://www.youtube.com/watch?v=<id>` (preserving `t`), and metadata is extracted with `skip_download` — no video is downloaded until you start analysis.
+- **Analyze & map moments** fetches metadata + the Most Replayed heatmap, downloads only the low-bitrate audio stream, detects audio spikes, builds the waveform and opens the Timeline Editor with mapped clips. No full-quality video is downloaded and no `source.*` video file is created yet.
+- The Timeline Editor previews analysis-first projects with the embedded YouTube iframe player (custom play/pause/seek synced to the clip window); only the clip ranges you keep are fetched via `yt-dlp --download-sections` when you export (or call `POST /api/projects/{id}/download-clips`).
 - Active/upcoming live streams cannot be previewed; wait for the stream to finish and paste the replay/VOD URL.
 
 ---
@@ -150,14 +162,14 @@ The frontend proxies every `/api/*` request to the backend via a Next.js rewrite
 
 ### 3. FFmpeg setup
 
-The backend looks for `ffmpeg`, `ffprobe` and `yt-dlp` in this order:
+The backend resolves `ffmpeg`, `ffprobe` and `yt-dlp` through a shared resolver in `backend/services/media.py`:
 
-1. `PATH`
-2. environment variables `FFMPEG_PATH`, `FFPROBE_PATH`, `YTDLP_PATH`
-3. `ffmpeg_path`, `ffprobe_path`, `ytdlp_path` in `backend/config.json`
-4. common install folders (WinGet Links, Scoop shims, `%LOCALAPPDATA%\Programs\ffmpeg\bin`, `C:\ffmpeg\bin`, `C:\Program Files\ffmpeg\bin`, `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`)
+1. explicit overrides: environment variables `FFMPEG_PATH`, `FFPROBE_PATH`, `YTDLP_PATH` (or lowercase), then `ffmpeg_path`, `ffprobe_path`, `ytdlp_path` in `backend/config.json`
+2. bundled and common install folders: `backend/bin/` (and the data `bin/` folder — `%APPDATA%\Clipper Aplication\backend\bin` when packaged), WinGet Links and the `WinGet\Packages` tree (for `Gyan.FFmpeg`), Scoop shims, `%LOCALAPPDATA%\Programs\ffmpeg\bin`, Chocolatey (`C:\ProgramData\chocolatey\bin`), `C:\ffmpeg\bin`, `C:\Program Files\ffmpeg\bin`, `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`
+3. merged `PATH` (current process `PATH` plus Windows Machine and User `PATH` read from the registry; cached for 10 s)
+4. `imageio-ffmpeg` fallback for `ffmpeg` (installed by `backend/requirements.txt`), hard-linked/copied once to a stable `bin/ffmpeg.exe` so `yt-dlp --ffmpeg-location` can use it
 
-`yt-dlp` also works as the Python module (`python -m yt_dlp`) since it is installed with `backend/requirements.txt` — no separate binary is required.
+For `ffprobe`, the resolver also checks next to any resolved `ffmpeg`. If only `imageio-ffmpeg` is available, the UI shows the ffprobe badge green as *via FFmpeg* and media probing transparently falls back to `ffmpeg -i`; no separate `ffprobe` executable is required for basic workflows. `yt-dlp` also works as the Python module (`python -m yt_dlp`) since it is installed with `backend/requirements.txt` — no separate binary is required. Every YouTube range download receives an explicit `ffmpeg_location` directory pointing at the resolved FFmpeg.
 
 Useful commands:
 
@@ -179,7 +191,7 @@ $env:FFMPEG_PATH  = "C:\tools\ffmpeg\bin\ffmpeg.exe"
 $env:FFPROBE_PATH = "C:\tools\ffmpeg\bin\ffprobe.exe"
 ```
 
-You can also set the paths permanently in `backend/config.json` or through `PUT /api/system/config`. Verify in the UI system bar, or with:
+You can also set the paths permanently in `backend/config.json` or through `PUT /api/system/config`, or drop `ffmpeg.exe` / `ffprobe.exe` into `backend/bin/`. Verify in the UI system bar (green **FFmpeg** and **ffprobe** badges), or with:
 
 ```powershell
 curl http://127.0.0.1:8000/api/system/hardware
@@ -193,9 +205,11 @@ The response reports `ffmpeg.available`, `encoders.libx264`, `encoders.h264_nven
 
 ### Home
 
-1. Pick **YouTube**, **Upload** or a local **path** and start the project. Local files are referenced in place; uploads and YouTube downloads are stored in `backend/workspace/<project_id>/`.
-2. A progress card shows ingestion (download → probe → audio extraction → waveform/analysis). When it completes you are taken to the editor automatically.
-3. The top-right **system bar** shows the detected tools and lets you switch hardware mode between **Auto**, **CPU** and **CUDA**. Changes apply to the next job and are saved in `backend/config.json`.
+1. Pick **YouTube**, **Upload** or a local **path** and start the project. Local files are referenced in place; uploads are stored in `backend/workspace/<project_id>/`.
+   - **YouTube** uses the analyze-first flow: **Preview** fetches metadata and the Most Replayed heatmap without downloading, and **Analyze & map moments** downloads only the low-bitrate audio stream to detect spikes and build the waveform, maps highlight clips and opens the Timeline Editor. The full video is **never** downloaded upfront — only the clip ranges you export are fetched (`sections/` under the project workspace).
+   - **Upload / local path** keep the classic flow: probe → audio extraction → waveform/highlight analysis.
+2. A progress card shows the active work ("Mapping highlight moments." for YouTube analysis, "Preparing your video." for uploads/local files). When it completes you are taken to the editor automatically.
+3. The top-right **system bar** shows the detected tools (green **FFmpeg** / **ffprobe** badges when available) and lets you switch hardware mode between **Auto**, **CPU** and **CUDA**. Changes apply to the next job and are saved in `backend/config.json`.
 4. **Recent projects** lists every project with status, duration, clip/export counts and a delete button. Deleting a project removes its workspace metadata and exports, never your original local files.
 
 ### Editor
@@ -204,12 +218,13 @@ The editor has three columns:
 
 - **Clips (left)** — detection settings (collapsible) with **Re-detect highlights**, plus the clip cards. Each card can be included/excluded, renamed, trimmed with `START` / `END` time inputs (`mm:ss.t`), deleted, or selected as the active clip. **Add clip** creates a custom clip in the next free gap (starting at the playhead when possible, up to 5 seconds).
 - **Preview + Timeline (center)**
-  - Live video preview of the selected clip. Clip overlays show the clip name and time range; captions render live with active-word highlighting.
+  - Analyze-first YouTube projects show an **Analyze-first mode** banner with a `sections saved` counter and preview through the embedded YouTube iframe player: custom play/pause, clip-start/clip-end jumps and seeking stay synced to the selected clip window. Local/uploaded projects preview the actual `<video>` file.
+  - Clip overlays show the clip name and time range; captions render live with active-word highlighting.
   - Toggle **Original 16:9** / **Vertical 9:16** and **Crop** / **Blur fill** directly above the preview to see the export framing; these settings are shared with the export dialog.
   - Transport controls: jump to clip start, play/pause (also `Space` when not typing), jump to clip end, and *Start here* / *End here* to trim the selected clip to the current playhead.
-  - **waveSurfer.js timeline**: click anywhere to seek, switch **Focus clip** (zoomed around the selected clip) or **Full video**, and drag the highlighted clip's edges to trim it. Overlapping or too-short trims are rejected with a message.
+  - **wavesurfer.js timeline**: click anywhere to seek, switch **Focus clip** (zoomed around the selected clip) or **Full video**, and drag the highlighted clip's edges to trim it. Overlapping or too-short trims are rejected with a message.
 - **Captions / Style (right)**
-  - **Captions**: transcribe the included clips or just the selected clip; choose Whisper model, language and VAD; edit caption line text and start/end times; add or delete lines; **Save changes** validates overlaps and persists via the API; trash icon deletes the clip's captions. Timecodes in the editor are relative to the clip start.
+  - **Captions**: transcribe the included clips or just the selected clip; choose Whisper model, language and VAD. Whisper runs only on the selected clip/section windows (using the downloaded section, or the analysis audio window when no full section is saved yet) — never the whole multi-hour video. Edit caption line text and start/end times; add or delete lines; **Save changes** validates overlaps and persists via the API; trash icon deletes the clip's captions. Timecodes in the editor are relative to the clip start. The **.SRT** and **.ASS** buttons download subtitles for the selected clip right from the Caption Editor (`.ass` uses the current custom font + word-highlight animation style).
   - **Style**: font family (system + custom fonts), font size, text/highlight/outline colors, outline thickness, shadow, position (top/center/bottom), bold, uppercase, words per caption, margin; live sample; changes update the preview immediately and persist locally in your browser.
 
 ### Export
@@ -217,12 +232,15 @@ The editor has three columns:
 Click **Export** in the header:
 
 - **Included clips** list (captions badge per clip) and total source time.
+- For analyze-first YouTube projects, starting an export with included clips that have no saved section first shows a **download phase** ("Downloading only the selected clip ranges"): only the missing clip ranges are fetched with `yt-dlp --download-sections` + `--force-keyframes-at-cuts` and an explicit `--ffmpeg-location`; clips whose saved section already covers their range are skipped. Then rendering continues automatically.
 - **Output mode**: `Individual clips` (one MP4 per clip) or `Merged compilation` (single MP4 with transitions).
 - **Frame**: `Original` (source dimensions) or `Vertical 9:16` (1080×1920) with `Center crop` or `Blurred background`.
 - **Fades**: fade in / fade out and fade duration (applied to every clip in individual mode, or to the start/end of the compilation in merged mode).
-- **Burn in captions**: toggles subtitle burn-in and shows the active style summary and palette; style is edited in the Style tab.
+- **Burn in captions**: toggles subtitle burn-in and shows the active style summary and palette; style is edited in the Style tab. Leave it off to export a clean video and deliver subtitles as separate files.
+- **Save separate .srt + .ass** (on by default): writes clip-timed `.srt` and `.ass` sidecar files next to each rendered MP4 (or shifted to the merged compilation timeline for merged exports).
+- **Subtitle downloads**: per-clip **.SRT** / **.ASS** buttons in the included-clips list, and **.SRT** / **.ASS** buttons that produce a merged-timeline file for all included clips with captions.
 - **Transition between clips** (merged mode only): none, fade, dissolve, wipe left, wipe right, slide up, zoom in, pixelize + transition duration (automatically shortened when a clip is too short for the requested overlap).
-- **Export history**: every rendered file with duration, resolution, size, mode, aspect, transition and timestamp, an **MP4** download button, a delete button and an **Open folder** shortcut.
+- **Export history**: every rendered file with duration, resolution, size, mode, aspect, transition and timestamp, an **MP4** download button, **SRT** / **ASS** sidecar download buttons (when written), a delete button and an **Open folder** shortcut. Deleting an export also removes its sidecar files.
 
 Exports are written to `backend/exports/<project_id>/`, and each rendered file is recorded in the project metadata so the export history survives restarts.
 
@@ -257,7 +275,7 @@ Environment variables:
 
 - Backend binaries: `FFMPEG_PATH`, `FFPROBE_PATH`, `YTDLP_PATH`.
 - Frontend: `BACKEND_URL` (rewrite destination, default `http://127.0.0.1:8000`), `CLIPPER_STANDALONE=1` (build as standalone server; used by `npm run build:standalone`).
-- Desktop: `CLIPPER_PYTHON` (explicit Python interpreter), `CLIPPER_DATA_DIR` (relocates config/workspace/exports/models/logs; the packaged app sets this to `%APPDATA%\Clipper Aplication\backend`), `CLIPPER_FONTS_DIR`, `CLIPPER_LOGS_DIR`.
+- Desktop: `CLIPPER_PYTHON` (explicit Python interpreter), `CLIPPER_DATA_DIR` (relocates config/workspace/exports/models/logs; the packaged app sets this to `%APPDATA%\Clipper Aplication\backend`), `CLIPPER_FONTS_DIR`, `CLIPPER_LOGS_DIR`, `CLIPPER_DOWNLOAD_DIR` (optional folder where Electron auto-saves downloads instead of showing the native save dialog).
 
 ### Local data locations
 
@@ -265,8 +283,8 @@ Default (source/browser) locations; packaged desktop builds use the same layout 
 
 | Path | Contents | Git |
 | --- | --- | --- |
-| `backend/workspace/<project_id>/` | Project metadata, downloaded/uploaded source, analysis audio, waveform, thumbnails | ignored |
-| `backend/exports/<project_id>/` | Rendered MP4s + export manifest | ignored |
+| `backend/workspace/<project_id>/` | Project metadata, downloaded/uploaded source, analysis audio, waveform, thumbnails, `sections/` (yt-dlp clip-range downloads), `subtitles/` (generated `.srt`/`.ass`) | ignored |
+| `backend/exports/<project_id>/` | Rendered MP4s + `.srt`/`.ass` sidecars + export manifest | ignored |
 | `backend/models/` | Downloaded faster-whisper models | ignored |
 | `backend/fonts/` | Your custom caption fonts | ignored (except README/.gitkeep) |
 | `backend/logs/app.log` | Desktop wrapper + backend/frontend process logs | ignored |
@@ -284,11 +302,12 @@ Interactive documentation: `http://127.0.0.1:8000/docs` (OpenAPI JSON at `/opena
 | --- | --- |
 | System | `GET /api/health`, `GET /api/system/hardware?force=true`, `GET /api/system/config`, `PUT /api/system/config` |
 | Jobs | `GET /api/jobs`, `GET /api/jobs/{job_id}`, `DELETE /api/jobs/{job_id}`, `GET /api/jobs/{job_id}/events` (SSE progress) |
-| Projects | `GET /api/projects`, `GET /api/projects/{id}`, `DELETE /api/projects/{id}`, `POST /api/projects/youtube/info`, `POST /api/projects/youtube`, `POST /api/projects/local`, `POST /api/projects/upload` |
+| Projects | `GET /api/projects`, `GET /api/projects/{id}`, `DELETE /api/projects/{id}`, `POST /api/projects/youtube/info`, `POST /api/projects/youtube` (analyze-first; returns a `youtube_analyze` job), `POST /api/projects/{id}/download-clips` (`{"clip_ids": [...] | null}`; downloads only those clip ranges), `POST /api/projects/local`, `POST /api/projects/upload` |
 | Project media | `GET|HEAD /api/projects/{id}/video` (HTTP Range / 206 streaming), `GET /api/projects/{id}/audio`, `GET /api/projects/{id}/thumbnail`, `GET /api/projects/{id}/waveform`, `GET /api/projects/{id}/export-dir` |
 | Clips | `GET /api/projects/{id}/clips`, `POST /api/projects/{id}/clips/detect`, `POST /api/projects/{id}/clips`, `PATCH /api/projects/{id}/clips/{clip_id}`, `DELETE /api/projects/{id}/clips/{clip_id}` |
 | Captions | `POST /api/projects/{id}/transcribe`, `GET /api/projects/{id}/captions`, `PUT /api/projects/{id}/clips/{clip_id}/captions`, `DELETE /api/projects/{id}/clips/{clip_id}/captions` |
-| Exports | `POST /api/projects/{id}/export`, `GET /api/projects/{id}/exports`, `GET /api/exports/{id}/{filename}`, `DELETE /api/exports/{id}/{filename}`, `POST /api/projects/{id}/exports/open` |
+| Subtitles | `POST /api/projects/{id}/subtitles` (body: `format: "srt"|"ass"`, optional `clip_id` or `clip_ids`, `style`, `aspect`, `transition`, `transition_duration`) → `{filename, url, cues, ...}`, `GET /api/projects/{id}/subtitles/{filename}` |
+| Exports | `POST /api/projects/{id}/export` (supports `subtitles_sidecar`, default `true`), `GET /api/projects/{id}/exports`, `GET /api/exports/{id}/{filename}`, `DELETE /api/exports/{id}/{filename}` (also removes sidecars), `POST /api/projects/{id}/exports/open` |
 | Fonts | `GET /api/fonts`, `GET /api/fonts/custom` |
 
 Long-running operations (ingest, highlight detection, transcription, export) return `{ "project_id": ..., "job": ... }` immediately and report progress through the job endpoints. Caption timestamps are stored as absolute project times; the editor converts to/from clip-relative times.
@@ -328,14 +347,14 @@ Clipper_Aplication/
 │   ├── routers/                  HTTP endpoints (projects, clips, captions, exports, fonts, jobs, system)
 │   ├── services/
 │   │   ├── ingest.py             Project ingestion pipelines
-│   │   ├── downloader.py         yt-dlp wrapper + URL normalization + YouTube metadata/heatmap
-│   │   ├── media.py              ffmpeg/ffprobe/yt-dlp discovery & helpers
+│   │   ├── downloader.py         yt-dlp wrapper: URL normalization, metadata/heatmap, audio-only + section downloads
+│   │   ├── media.py              ffmpeg/ffprobe/yt-dlp resolver, imageio-ffmpeg fallback, probing & audio extraction
 │   │   ├── hardware.py           Hardware detection, CUDA/NVENC resolution
 │   │   ├── detector.py           Audio spike + heatmap highlight detection
 │   │   ├── waveform.py           Peak extraction for the timeline
-│   │   ├── transcriber.py        faster-whisper word-level transcription
-│   │   ├── subtitle_ass.py       ASS subtitle generation & chunking
-│   │   ├── renderer.py           FFmpeg renderer (crop/blur, fades, xfade, burn-in)
+│   │   ├── transcriber.py        faster-whisper word-level transcription (clip/section windows only)
+│   │   ├── subtitle_ass.py       SRT/ASS generation & chunking (clip-timed and merged-timeline shifts)
+│   │   ├── renderer.py           FFmpeg renderer (crop/blur, fades, xfade, burn-in, .srt/.ass sidecars)
 │   │   ├── fonts.py              Font discovery (system + backend/fonts)
 │   │   ├── projects.py           Project storage helpers
 │   │   └── jobs.py               Background job manager
@@ -357,9 +376,13 @@ Clipper_Aplication/
 
 ## Troubleshooting
 
-- **“ffmpeg was not found” / export or ingest fails immediately** — install FFmpeg (full build) and confirm `ffmpeg -version` and `ffprobe -version` work, or set `FFMPEG_PATH` / `FFPROBE_PATH` (or `backend/config.json`). Check `GET /api/system/hardware` for `available: true`, `encoders.libx264: true`, `filters.ass: true`.
+- **“ffmpeg was not found” / export or ingest fails immediately** — install FFmpeg (full build) and confirm `ffmpeg -version` and `ffprobe -version` work, or set `FFMPEG_PATH` / `FFPROBE_PATH` (or `backend/config.json`), or drop `ffmpeg.exe` / `ffprobe.exe` into `backend/bin/`. The resolver in `backend/services/media.py` also searches common Windows install folders, reads Machine + User `PATH` from the registry, merges the full `PATH` inside the Electron desktop app, and falls back to the `imageio-ffmpeg` package (installed by `backend/requirements.txt`). Check `GET /api/system/hardware` for `available: true`, `encoders.libx264: true`, `filters.ass: true` and the UI system bar for green **FFmpeg** / **ffprobe** badges.
+- **FFmpeg badge is green but ffprobe is not installed** — with only `imageio-ffmpeg`, the ffprobe badge reports *via FFmpeg* and media probing falls back to `ffmpeg -i`. Install a full FFmpeg build for a real `ffprobe.exe`.
 - **System bar says FFmpeg is available but captions are missing in the export** — the FFmpeg build likely lacks the `ass` filter (libass). Use a full build from gyan.dev or your package manager's full variant.
 - **YouTube preview or download fails** — YouTube changes frequently; update `yt-dlp` (`pip install -U yt-dlp` inside the active environment) and retry. Age-restricted, private or region-locked videos may require cookies/sign-in and are not supported out of the box. Active/upcoming live streams are rejected on purpose (`This URL is an active live stream...`) — wait for the stream to end and use the replay/VOD URL; `/live/<id>`, `/shorts/<id>` and `youtu.be/<id>` links are normalized automatically.
+- **A long YouTube video seems stuck on “Mapping highlight moments”** — analysis downloads only the low-bitrate audio stream (audio-only, not the video) to detect spikes and build the waveform. The Timeline Editor opens as soon as moments are mapped; full-quality video is downloaded only for the clip ranges you export. If a range download fails, check the green FFmpeg badge (yt-dlp receives `--ffmpeg-location` from the resolver) and the job message in the Export dialog.
+- **Export rejects a clip with “Clip sections have not been downloaded yet”** — the UI's Export flow downloads missing sections automatically; API callers must first call `POST /api/projects/{id}/download-clips` for the clips they want to export after trimming or adding a clip.
+- **Subtitle download doesn't appear** — in Electron, downloads use the native Save dialog unless `CLIPPER_DOWNLOAD_DIR` is set; check `backend/logs/app.log` for `Download requested` / `Downloading ... to ...` / `Download ... finished` entries. `.srt`/`.ass` buttons require the clip(s) to have captions.
 - **Desktop splash shows “No usable Python environment found”** — the packaged app and launchers do not bundle Python. Install Python 3.10+, run `pip install -r backend/requirements.txt`, or create a venv at `backend/venv` (source) / `%APPDATA%\Clipper Aplication\venv` (packaged), or point `CLIPPER_PYTHON` at a working interpreter. The splash's **View logs** button opens `backend/logs/app.log` (`%APPDATA%\Clipper Aplication\backend\logs\app.log` for packaged builds).
 - **Desktop app says port 8000 is already in use** — another program (not a healthy Clipper backend) owns port 8000. Close it and relaunch; the splash screen will not kill unrelated processes.
 - **Electron window is blank or frontend fails to start** — check `backend/logs/app.log` for Next.js output, delete `frontend/.next` and run `"Launch Clipper.bat" --rebuild` (source mode), or rebuild the installer with `npm run build:desktop`. In packaged builds, make sure the extracted `resources/frontend-next/standalone/node_modules` folder exists (the installer includes it).
@@ -379,7 +402,9 @@ Clipper_Aplication/
 After setup, a quick end-to-end check:
 
 1. `GET http://127.0.0.1:8000/api/health` → `{"status":"ok", ...}`.
-2. `GET http://127.0.0.1:8000/api/system/hardware` → FFmpeg, ffprobe and yt-dlp available; effective encoder `libx264` or `h264_nvenc`.
-3. Open `http://127.0.0.1:3000` (browser mode) or launch **`Launch Clipper.vbs`** (desktop mode) → system bar shows tools, no console errors.
+2. `GET http://127.0.0.1:8000/api/system/hardware` → FFmpeg, ffprobe (or FFmpeg fallback) and yt-dlp available; effective encoder `libx264` or `h264_nvenc`.
+3. Open `http://127.0.0.1:3000` (browser mode) or launch **`Launch Clipper.vbs`** (desktop mode) → system bar shows green **FFmpeg** / **ffprobe** badges, no console errors.
 4. Desktop mode only: the splash changes to the native window, the **Local path** tab shows **Browse Video File…** and fills the exact selected path, YouTube **Preview** returns metadata/heatmap (or a real backend error, never “Cannot reach the backend API”), and closing the window stops Python, the frontend server and any child processes.
-5. Add a local video, wait for the editor, click **Detect highlights**, **Transcribe**, review **Captions**, tweak **Style**, then **Export** and download the MP4 from the history list.
+5. **Long YouTube analyze-first flow**: paste a multi-hour URL, click **Analyze & map moments** → the editor opens with mapped clips, an **Analyze-first mode** banner and the embedded YouTube preview playing/skipping within the selected clip; no `source.*` video file is created and only `audio.wav` + `waveform.json` are present in the workspace. Selecting/trimming clips and clicking **Export** downloads only those ranges (`sections/` appears, the `sections saved` counter increases) and renders them.
+6. Add a local video, wait for the editor, click **Detect highlights**, **Transcribe**, review **Captions**, tweak **Style**, then **Export** and download the MP4 from the history list.
+7. In **Captions** click **.SRT** / **.ASS** to download subtitles for the selected clip; in **Export** confirm **Save separate .srt + .ass** is on, export, and download the `.srt`/`.ass` sidecars from the export history (or the standalone subtitle buttons in the dialog). Turning **Burn in captions** off still produces the separate subtitle files.

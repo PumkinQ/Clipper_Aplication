@@ -34,6 +34,7 @@ export const DEFAULT_DETECTION_PARAMS: DetectionParams = {
 export const DEFAULT_EXPORT_SETTINGS: ExportSettings = {
   mode: "individual",
   captions_enabled: true,
+  subtitles_sidecar: true,
   transition: "fade",
   transition_duration: 0.8,
   aspect: "original",

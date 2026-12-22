@@ -18,6 +18,8 @@ import type {
   JobAccepted,
   Project,
   ProjectSummary,
+  SubtitleRequestPayload,
+  SubtitleResponse,
   TranscribeRequest,
   WaveformResponse,
   YoutubeInfo,
@@ -224,6 +226,17 @@ export function createFromYoutube(url: string): Promise<JobAccepted> {
   });
 }
 
+export function downloadClipSections(
+  projectId: string,
+  clipIds?: string[] | null,
+): Promise<JobAccepted> {
+  return request<JobAccepted>(`/api/projects/${encodeURIComponent(projectId)}/download-clips`, {
+    method: "POST",
+    body: JSON.stringify({ clip_ids: clipIds ?? null }),
+    timeoutMs: YOUTUBE_DOWNLOAD_START_TIMEOUT_MS,
+  });
+}
+
 export function createFromLocalPath(path: string): Promise<JobAccepted> {
   return request<JobAccepted>("/api/projects/local", {
     method: "POST",
@@ -347,6 +360,20 @@ export function deleteClipCaptions(
   return request(`/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/captions`, {
     method: "DELETE",
   });
+}
+
+// ----------------------------------------------------------------- subtitles
+export function requestSubtitles(
+  projectId: string,
+  payload: SubtitleRequestPayload,
+): Promise<SubtitleResponse> {
+  return request<SubtitleResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/subtitles`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 // ----------------------------------------------------------------- exports

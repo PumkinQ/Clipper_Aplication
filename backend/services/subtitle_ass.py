@@ -268,6 +268,128 @@ def generate_ass(
     return "\n".join(lines), len(dialogues)
 
 
+def clip_and_shift_segments(
+    segments: list[dict[str, Any]] | None,
+    clip_start: float,
+    duration: float,
+    *,
+    offset: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Clip caption segments to a clip window and shift them onto a timeline.
+
+    ``segments`` are stored with absolute project timestamps.  The returned
+    copies cover only text inside ``[clip_start, clip_start + duration]`` and
+    have relative timestamps starting at ``offset`` (e.g. the clip's position
+    inside a merged compilation).
+    """
+    clip_start = float(clip_start)
+    duration = max(0.01, float(duration))
+    clip_end = clip_start + duration
+    offset = float(offset)
+    out: list[dict[str, Any]] = []
+    for segment in segments or []:
+        try:
+            seg_start = float(segment.get("start", 0.0))
+            seg_end = float(segment.get("end", seg_start + 0.5))
+        except (TypeError, ValueError):
+            continue
+        if seg_end <= clip_start + 0.001 or seg_start >= clip_end - 0.001:
+            continue
+        mapped_start = max(clip_start, seg_start) - clip_start + offset
+        mapped_end = min(clip_end, seg_end) - clip_start + offset
+        if mapped_end - mapped_start < 0.01:
+            continue
+        words_out: list[dict[str, Any]] = []
+        for word in segment.get("words") or []:
+            token = str(word.get("word") or "").strip()
+            if not token:
+                continue
+            try:
+                w_start = float(word.get("start", seg_start))
+                w_end = float(word.get("end", w_start + 0.1))
+            except (TypeError, ValueError):
+                continue
+            if w_end <= clip_start + 0.001 or w_start >= clip_end - 0.001:
+                continue
+            m_start = max(clip_start, w_start) - clip_start + offset
+            m_end = min(clip_end, w_end) - clip_start + offset
+            if m_end <= m_start:
+                m_end = min(offset + duration, m_start + 0.05)
+            words_out.append(
+                {
+                    "word": token,
+                    "start": round(m_start, 3),
+                    "end": round(m_end, 3),
+                    "probability": word.get("probability", 0.5),
+                }
+            )
+        text = re.sub(r"\s+", " ", str(segment.get("text") or "")).strip()
+        if not text and words_out:
+            text = " ".join(w["word"] for w in words_out)
+        if not text:
+            continue
+        out.append(
+            {
+                "start": round(mapped_start, 3),
+                "end": round(mapped_end, 3),
+                "text": text,
+                "words": sorted(words_out, key=lambda w: w["start"]),
+            }
+        )
+    out.sort(key=lambda s: s["start"])
+    return out
+
+
+def format_srt_time(seconds: float) -> str:
+    ms = max(0, int(round(float(seconds) * 1000)))
+    hours, rem = divmod(ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def generate_srt(
+    segments: list[dict[str, Any]] | None,
+    duration: float,
+    style: CaptionStyle | None = None,
+    *,
+    clip_start: float = 0.0,
+) -> tuple[str, int]:
+    """Build a standard SubRip (.srt) document for a clip/compilation."""
+    duration = max(0.01, float(duration))
+    uppercase = bool(style.uppercase) if style else False
+    clipped = clip_and_shift_segments(segments, clip_start, duration, offset=0.0)
+    cues: list[str] = []
+    for index, segment in enumerate(clipped, start=1):
+        start = max(0.0, min(duration, float(segment["start"])))
+        end = max(start + 0.05, min(duration, float(segment["end"])))
+        text = re.sub(r"\s+", " ", str(segment.get("text") or "")).strip()
+        if not text:
+            continue
+        if uppercase:
+            text = text.upper()
+        cues.append(
+            f"{len(cues) + 1}\n{format_srt_time(start)} --> {format_srt_time(end)}\n{text}\n"
+        )
+    return "\n".join(cues), len(cues)
+
+
+def write_srt(
+    output_path: str | Path,
+    segments: list[dict[str, Any]] | None,
+    duration: float,
+    style: CaptionStyle | None = None,
+    *,
+    clip_start: float = 0.0,
+) -> int:
+    """Generate and save an .srt file. Returns cue count."""
+    srt_text, count = generate_srt(segments, duration, style, clip_start=clip_start)
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(srt_text, encoding="utf-8")
+    return count
+
+
 def write_ass(
     output_path: str | Path,
     segments: list[dict[str, Any]] | None,
