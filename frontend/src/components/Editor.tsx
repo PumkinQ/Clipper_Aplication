@@ -1429,6 +1429,7 @@ export function Editor({ projectId }: { projectId: string }) {
               onSeek={handleSeek}
               onSelectClip={handleSelectClip}
               onTrimClip={handleTrimClip}
+              previewStream={analysisOnlyYoutube}
               youtubeId={youtubeId}
             />
           </section>

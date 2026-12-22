@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from config import EXPORTS_DIR
 from services.downloader import DownloadError, fetch_youtube_info
+from services.preview import PreviewError, ensure_clip_preview, proxy_preview_stream
 from services.ingest import (
     cleanup_failed_upload,
     run_download_sections,
@@ -346,6 +347,47 @@ def stream_project_video(project_id: str, request: Request) -> Response:
     if path is None:
         raise HTTPException(status_code=404, detail="Source video file is missing")
     return stream_file_with_ranges(request, path)
+
+
+@router.api_route("/{project_id}/preview-stream", methods=["GET", "HEAD"])
+def stream_project_preview(project_id: str, request: Request) -> Response:
+    """Proxy a direct progressive YouTube MP4 with HTTP Range support for HTML5 <video>."""
+    project = require_project(project_id)
+    local = video_path_for(project)
+    if local is not None:
+        return stream_file_with_ranges(request, local)
+    if project.get("source_type") != "youtube":
+        raise HTTPException(status_code=404, detail="Source video file is missing")
+    try:
+        status, headers, body = proxy_preview_stream(
+            project,
+            request.headers.get("range"),
+            head=request.method == "HEAD",
+        )
+    except PreviewError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if request.method == "HEAD" or body is None:
+        return Response(status_code=status, headers=headers)
+    return StreamingResponse(body, status_code=status, headers=headers)
+
+
+@router.api_route("/{project_id}/clips/{clip_id}/preview.mp4", methods=["GET", "HEAD"])
+def stream_clip_preview(project_id: str, clip_id: str, request: Request) -> Response:
+    """Serve an on-demand ±15 s buffered 480p section for one clip (fallback player source)."""
+    project = require_project(project_id)
+    clip = next((c for c in (project.get("clips") or []) if str(c.get("id")) == clip_id), None)
+    if clip is None:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    local = video_path_for(project)
+    if local is not None:
+        return stream_file_with_ranges(request, local)
+    if project.get("source_type") != "youtube":
+        raise HTTPException(status_code=404, detail="Clip preview is only available for YouTube projects.")
+    try:
+        path = ensure_clip_preview(project, clip)
+    except PreviewError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return stream_file_with_ranges(request, path, media_type=_media_type_for(path))
 
 
 @router.get("/{project_id}/audio")

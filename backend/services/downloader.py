@@ -360,6 +360,65 @@ def download_youtube_video(
     return final
 
 
+PREVIEW_FORMAT_SELECTOR = "18/best[ext=mp4][height<=480]/best[ext=mp4]"
+
+
+def resolve_progressive_mp4(url: str) -> dict[str, Any]:
+    """Resolve a direct, progressive MP4 URL suitable for HTML5 ``<video>`` proxying.
+
+    Raises :class:`DownloadError` when YouTube exposes no progressive MP4
+    stream so the caller can fall back to per-clip section downloads.
+    """
+    normalized = normalize_video_url(url)
+    yt_dlp = _import_ytdlp()
+    options = _ydl_base_options(require_ffmpeg=False)
+    options.update(
+        {
+            "skip_download": True,
+            "noplaylist": True,
+            "logger": _SilentLogger(),
+            "retries": 2,
+            "fragment_retries": 2,
+            "extractor_retries": 2,
+            "socket_timeout": 20,
+            "format": PREVIEW_FORMAT_SELECTOR,
+        }
+    )
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            raw = ydl.extract_info(normalized, download=False)
+    except Exception as exc:  # yt-dlp raises many exception types
+        raise DownloadError(f"Preview stream unavailable: {_short_error(exc)}") from exc
+    if not raw:
+        raise DownloadError("Preview stream unavailable: no video information returned.")
+    info = _first_entry(raw)
+    direct = info.get("url")
+    if not direct:
+        requested = info.get("requested_downloads") or []
+        if requested and isinstance(requested[0], dict):
+            direct = requested[0].get("url")
+    protocol = str(info.get("protocol") or "").lower()
+    if (
+        not isinstance(direct, str)
+        or not direct.startswith(("http://", "https://"))
+        or "m3u8" in protocol
+        or "dash" in protocol
+    ):
+        raise DownloadError("Preview stream unavailable: no progressive MP4 format is offered for this video.")
+    headers = {
+        str(key): str(value)
+        for key, value in (info.get("http_headers") or {}).items()
+        if isinstance(value, (str, int, float))
+    }
+    return {
+        "url": direct,
+        "headers": headers,
+        "format_id": info.get("format_id"),
+        "ext": info.get("ext") or "mp4",
+        "duration": _safe_float(info.get("duration")),
+    }
+
+
 def download_audio_only(
     url: str,
     output_dir: str | Path,
@@ -401,6 +460,8 @@ def download_section(
     *,
     on_progress: ProgressCallback | None = None,
     filename: str = "section",
+    max_height: int = 1080,
+    format_selector: str | None = None,
 ) -> Path:
     """Download only a ``[start, end]`` section of a video (yt-dlp download_ranges)."""
     url = normalize_video_url(url)
@@ -409,10 +470,15 @@ def download_section(
     yt_dlp = _import_ytdlp()
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
+    selector = format_selector or (
+        f"bv*[height<={max_height}][ext=mp4]+ba[ext=m4a]/"
+        f"bv*[height<={max_height}]+ba/"
+        f"b[height<={max_height}][ext=mp4]/b[height<={max_height}]/b"
+    )
     options = _ydl_base_options()
     options.update(
         {
-            "format": "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
+            "format": selector,
             "outtmpl": {"default": str(directory / f"{filename}.%(ext)s")},
             "merge_output_format": "mp4",
             "download_ranges": yt_dlp.utils.download_range_func(None, [(float(start), float(end))]),

@@ -218,7 +218,13 @@ def _clip_source(project: dict[str, Any], clip: dict[str, Any]) -> tuple[Path, f
     )
 
 
-def _extract_single_source_frame(source: Path, media_time: float, dest: Path, max_width: int = 1280) -> None:
+def _extract_single_source_frame(
+    source: Path | str,
+    media_time: float,
+    dest: Path,
+    max_width: int = 1280,
+    input_args: list[str] | None = None,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     seek = max(0.0, media_time)
     tmp = dest.with_suffix(".raw.jpg")
@@ -228,6 +234,7 @@ def _extract_single_source_frame(source: Path, media_time: float, dest: Path, ma
         "-y",
         "-loglevel",
         "error",
+        *(input_args or []),
         "-ss",
         f"{seek:.3f}",
         "-i",
@@ -429,15 +436,21 @@ def capture_frame(project_id: str, time: float, clip_id: str | None = None) -> d
     project = _project_or_raise(project_id)
     clip = _find_clip(project, clip_id) if clip_id else None
     full = video_path_for(project)
+    source: Path | str | None = None
+    base_time = 0.0
+    input_args: list[str] = []
     if clip is not None:
-        source, base_time = _clip_source(project, clip)
+        if full is not None:
+            source, base_time = full, 0.0
+        else:
+            section = clip_media_path(project, clip)
+            if section is not None:
+                source, base_time = Path(section["path"]), float(section.get("source_start", 0.0))
     elif full is not None:
         source, base_time = full, 0.0
     else:
         # Analysis-first YouTube project without a selected clip: use the first
         # downloaded clip section that covers the requested time.
-        source = None
-        base_time = 0.0
         for candidate in project.get("clips") or []:
             section = clip_media_path(project, candidate)
             if section is None:
@@ -447,8 +460,68 @@ def capture_frame(project_id: str, time: float, clip_id: str | None = None) -> d
             if start - 0.05 <= time <= end + 0.05:
                 source, base_time = Path(section["path"]), start
                 break
-        if source is None:
-            raise ThumbnailError("No source video or downloaded clip section is available for this frame.")
+    remote_fallback_clip: dict[str, Any] | None = None
+    if source is None and project.get("source_type") == "youtube":
+        # Analyze-first projects don't keep the full video around. Reuse an
+        # already-cached ±15 s preview section first, then try the progressive
+        # stream URL, and finally download the clip's preview section on demand.
+        from services.preview import (
+            PREVIEW_BUFFER_SECONDS,
+            PreviewError,
+            cached_clip_preview,
+            ensure_clip_preview,
+            resolve_preview_stream,
+        )
+
+        covering_clip = clip
+        if covering_clip is None:
+            for candidate in project.get("clips") or []:
+                try:
+                    candidate_start = float(candidate.get("start", 0.0))
+                    candidate_end = float(candidate.get("end", candidate_start))
+                except (TypeError, ValueError):
+                    continue
+                if candidate_start - 0.05 <= time <= candidate_end + 0.05:
+                    covering_clip = candidate
+                    break
+        remote_fallback_clip = covering_clip
+        cached = cached_clip_preview(project, covering_clip) if covering_clip is not None else None
+        if cached is not None:
+            source, base_time = cached[0], cached[1]
+        else:
+            stream: dict[str, Any] | None = None
+            stream_error: Exception | None = None
+            try:
+                stream = resolve_preview_stream(project)
+            except Exception as exc:  # noqa: BLE001 - fall through to clip preview
+                stream_error = exc
+            url = stream.get("url") if stream else None
+            if isinstance(url, str) and url:
+                source = url
+                base_time = 0.0
+                headers = stream.get("headers") or {}
+                ua = headers.get("User-Agent") or headers.get("user-agent")
+                if ua:
+                    input_args.extend(["-user_agent", str(ua)])
+                referer = headers.get("Referer") or headers.get("referer")
+                if referer:
+                    input_args.extend(["-referer", str(referer)])
+            elif covering_clip is not None:
+                try:
+                    source = ensure_clip_preview(project, covering_clip)
+                    base_time = max(0.0, float(covering_clip.get("start", 0.0)) - PREVIEW_BUFFER_SECONDS)
+                except PreviewError as exc:
+                    raise ThumbnailError(
+                        "The source video for this frame is not available yet. "
+                        f"Download the clip or use a local/uploaded video project ({exc})."
+                    ) from exc
+            else:
+                raise ThumbnailError(
+                    "The source video for this frame is not available yet. "
+                    f"Download the clip or use a local/uploaded video project ({stream_error or 'preview stream unavailable'})."
+                )
+    if source is None:
+        raise ThumbnailError("No source video or downloaded clip section is available for this frame.")
     media_time = float(time) - base_time
     if media_time < -0.05:
         raise ThumbnailError("Requested time is before the available clip media")
@@ -458,7 +531,32 @@ def capture_frame(project_id: str, time: float, clip_id: str | None = None) -> d
     if max_time is not None and media_time > max_time:
         raise ThumbnailError("Requested time is after the available clip media")
     dest = assets_dir(project_id) / "captures" / f"capture_{int(round(float(time) * 1000))}_{uuid.uuid4().hex[:6]}.jpg"
-    _extract_single_source_frame(source, max(0.0, media_time), dest, max_width=1920)
+    try:
+        _extract_single_source_frame(
+            source,
+            max(0.0, media_time),
+            dest,
+            max_width=1920,
+            input_args=input_args,
+        )
+    except ThumbnailError:
+        # The remote stream grab can fail (expired token / partial format in a
+        # browser-unfriendly way); fall back to the buffered clip section file.
+        if isinstance(source, str) and remote_fallback_clip is not None:
+            from services.preview import PREVIEW_BUFFER_SECONDS, ensure_clip_preview
+
+            fallback_path = ensure_clip_preview(project, remote_fallback_clip)
+            fallback_start = max(
+                0.0, float(remote_fallback_clip.get("start", 0.0)) - PREVIEW_BUFFER_SECONDS
+            )
+            _extract_single_source_frame(
+                fallback_path,
+                max(0.0, float(time) - fallback_start),
+                dest,
+                max_width=1920,
+            )
+        else:
+            raise
     return _asset_info(
         project_id,
         dest,
