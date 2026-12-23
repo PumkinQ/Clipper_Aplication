@@ -1,8 +1,11 @@
 """yt-dlp wrapper: metadata, heatmap extraction and media downloads."""
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +24,14 @@ _YOUTUBE_HOSTS = {
     "www.youtube-nocookie.com",
 }
 _YOUTU_BE_HOSTS = {"youtu.be", "www.youtu.be"}
+_MUSIC_URL_HOSTS = {
+    "music.youtube.com",
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+}
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,}$")
 
 
@@ -68,6 +79,68 @@ def normalize_video_url(url: str) -> str:
     if time_value and re.match(r"^\d+(\.\d+)?s?$", time_value):
         canonical += f"&t={time_value}"
     return canonical
+
+
+def youtube_video_id(url: str) -> str | None:
+    """Return the YouTube video id from watch / youtu.be / shorts / live URLs."""
+    try:
+        parsed = urlsplit((url or "").strip())
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    parts = [part for part in parsed.path.split("/") if part]
+    video_id: str | None = None
+    if host in _YOUTU_BE_HOSTS and parts:
+        video_id = parts[0]
+    elif host in _YOUTUBE_HOSTS:
+        if len(parts) >= 2 and parts[0].lower() in {"live", "shorts", "embed", "v"}:
+            video_id = parts[1]
+        else:
+            query = parse_qs(parsed.query)
+            video_id = (query.get("v") or [None])[0]
+    if video_id and _VIDEO_ID_RE.match(video_id):
+        return video_id
+    return None
+
+
+def normalize_music_url(url: str) -> str:
+    """Normalize a YouTube / YouTube Music track URL to a single-video watch URL.
+
+    Accepts ``music.youtube.com/watch?v=...``, ``youtube.com/watch?v=...`` and
+    ``youtu.be/<id>`` (with or without scheme). All playlist / radio query
+    parameters (``list``, ``index``, ``start_radio``, ...) are dropped so
+    yt-dlp (``--no-playlist``) downloads only the one track, never a playlist.
+    """
+    raw = (url or "").strip().strip('"').strip("'")
+    if not raw:
+        raise DownloadError("Paste a YouTube or YouTube Music URL.")
+    if not re.match(r"^https?://", raw, re.IGNORECASE):
+        if re.match(
+            r"^(?:music\.youtube\.com|(?:www\.|m\.)?youtube\.com|(?:www\.)?youtu\.be)/",
+            raw,
+            re.IGNORECASE,
+        ):
+            raw = f"https://{raw}"
+    raw = validate_url(raw)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise DownloadError("Please enter a valid YouTube or YouTube Music URL.") from exc
+    host = (parsed.hostname or "").lower()
+    if host not in _MUSIC_URL_HOSTS:
+        raise DownloadError(
+            "Please paste a YouTube or YouTube Music URL "
+            "(music.youtube.com, youtube.com or youtu.be)."
+        )
+    video_id = youtube_video_id(raw)
+    if not video_id:
+        if "list=" in parsed.query.lower() or "/playlist" in parsed.path.lower():
+            raise DownloadError(
+                "Playlist-only links are not supported. Open the song and paste its "
+                "single-track YouTube / YouTube Music URL."
+            )
+        raise DownloadError("That URL does not point to a single YouTube / YouTube Music track.")
+    return f"https://www.youtube.com/watch?v={video_id}"
 
 
 def _ydl_base_options(*, require_ffmpeg: bool = True) -> dict[str, Any]:
@@ -450,6 +523,171 @@ def download_audio_only(
     if not final:
         raise DownloadError("Audio download produced no file.")
     return final
+
+
+def _normalize_music_metadata(
+    info: dict[str, Any], *, video_id: str, url: str
+) -> dict[str, Any]:
+    """Pick the user-facing metadata for a single downloaded/looked-up track."""
+    title = str(info.get("title") or info.get("track") or video_id).strip() or video_id
+    artist = (
+        info.get("artist")
+        or info.get("creator")
+        or info.get("album_artist")
+        or info.get("uploader")
+        or info.get("channel")
+        or ""
+    )
+    channel = info.get("channel") or info.get("uploader") or artist
+    thumbnail = info.get("thumbnail")
+    if not thumbnail:
+        thumbnails = info.get("thumbnails")
+        if isinstance(thumbnails, list):
+            for entry in reversed(thumbnails):
+                if isinstance(entry, dict) and isinstance(entry.get("url"), str):
+                    thumbnail = entry["url"]
+                    break
+    duration = _safe_float(info.get("duration"))
+    webpage = info.get("webpage_url") or url
+    return {
+        "video_id": video_id,
+        "title": title[:200],
+        "artist": str(artist).strip()[:160],
+        "channel": str(channel).strip()[:160],
+        "duration": round(duration, 3) if duration > 0 else None,
+        "thumbnail": thumbnail if isinstance(thumbnail, str) else None,
+        "webpage_url": webpage if isinstance(webpage, str) else url,
+    }
+
+
+def _read_music_meta(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_music_meta(path: Path, meta: dict[str, Any]) -> None:
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def fetch_music_metadata(url: str) -> dict[str, Any]:
+    """Fetch metadata for one YouTube / YouTube Music track (no playlist, no download)."""
+    canonical = normalize_music_url(url)
+    video_id = youtube_video_id(canonical)
+    if not video_id:
+        raise DownloadError("Could not determine the YouTube track id from this URL.")
+    yt_dlp = _import_ytdlp()
+    options = _ydl_base_options()
+    options.update(
+        {
+            "skip_download": True,
+            "logger": _SilentLogger(),
+            "retries": 2,
+            "fragment_retries": 2,
+            "extractor_retries": 2,
+            "socket_timeout": 20,
+            "noplaylist": True,
+            "playlist_items": "1",
+        }
+    )
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            raw = ydl.extract_info(canonical, download=False)
+    except Exception as exc:  # yt-dlp raises many exception types
+        raise DownloadError(f"Could not load track info: {_short_error(exc)}") from exc
+    if not isinstance(raw, dict):
+        raise DownloadError("No track information returned for this URL.")
+    info = _first_entry(raw)
+    return _normalize_music_metadata(info, video_id=video_id, url=canonical)
+
+
+def download_music_track(
+    url: str,
+    output_dir: str | Path,
+    *,
+    video_id: str | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Download one YouTube / YouTube Music track to ``<video_id>.mp3`` (192 kbps).
+
+    The canonical single-video URL is always used (playlist params stripped) and
+    yt-dlp runs with ``noplaylist``. Files are cached by video id: an existing
+    non-empty ``<video_id>.mp3`` is returned immediately with its sidecar
+    ``<video_id>.json`` metadata (re-using the same URL is instant).
+    """
+    canonical = normalize_music_url(url)
+    resolved_id = video_id or youtube_video_id(canonical)
+    if not resolved_id or not _VIDEO_ID_RE.match(resolved_id):
+        raise DownloadError("Could not determine the YouTube track id from this URL.")
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / f"{resolved_id}.mp3"
+    meta_path = directory / f"{resolved_id}.json"
+
+    if destination.is_file() and destination.stat().st_size > 0:
+        meta = _read_music_meta(meta_path)
+        if not meta or not meta.get("title") or not meta.get("duration"):
+            try:
+                meta = fetch_music_metadata(canonical)
+            except DownloadError:
+                meta = _normalize_music_metadata({}, video_id=resolved_id, url=canonical)
+            _write_music_meta(meta_path, meta)
+        return destination, meta
+
+    yt_dlp = _import_ytdlp()
+    staging = directory / f".tmp_music_{resolved_id}_{uuid.uuid4().hex[:8]}"
+    staging.mkdir(parents=True, exist_ok=True)
+    options = _ydl_base_options()
+    options.update(
+        {
+            "format": "bestaudio/best",
+            "outtmpl": {"default": str(staging / f"{resolved_id}.%(ext)s")},
+            "logger": _SilentLogger(),
+            "progress_hooks": [_progress_hook(on_progress)],
+            "overwrites": True,
+            "noplaylist": True,
+            "playlist_items": "1",
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+    )
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            raw = ydl.extract_info(canonical, download=True)
+        if not isinstance(raw, dict):
+            raise DownloadError("No track information returned for this URL.")
+        info = _first_entry(raw)
+        produced = staging / f"{resolved_id}.mp3"
+        if not produced.is_file():
+            candidates = sorted(staging.glob("*.mp3"))
+            produced = candidates[0] if candidates else produced
+        if not produced.is_file() or produced.stat().st_size <= 0:
+            raise DownloadError("Audio download finished but no MP3 file was produced.")
+        os.replace(produced, destination)
+        meta = _normalize_music_metadata(info, video_id=resolved_id, url=canonical)
+        _write_music_meta(meta_path, meta)
+        return destination, meta
+    except DownloadError:
+        raise
+    except Exception as exc:  # yt-dlp raises many exception types
+        raise DownloadError(f"Audio download failed: {_short_error(exc)}") from exc
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def download_section(

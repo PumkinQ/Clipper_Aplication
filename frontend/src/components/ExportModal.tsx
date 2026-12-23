@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -21,7 +21,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { analyzeProjectMusic, getBeatPlan } from "@/lib/api";
+import { analyzeProjectMusic, getBeatPlan, loadProjectMusicFromUrl } from "@/lib/api";
 import { TRANSITIONS } from "@/lib/defaults";
 import { cn, errorMessage, formatBytes, formatClock, formatDuration } from "@/lib/format";
 import type {
@@ -136,8 +136,14 @@ export function ExportModal({
   const [deletingThumb, setDeletingThumb] = useState(false);
   const [subtitleBusy, setSubtitleBusy] = useState<string | null>(null);
   const musicInputRef = useRef<HTMLInputElement | null>(null);
+  const musicAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [musicTab, setMusicTab] = useState<"url" | "local">("url");
+  const [musicUrl, setMusicUrl] = useState("");
+  const [musicUrlError, setMusicUrlError] = useState<string | null>(null);
+  const [musicDragOver, setMusicDragOver] = useState(false);
+  const [startNotice, setStartNotice] = useState<string | null>(null);
   const [localMusicPath, setLocalMusicPath] = useState("");
-  const [musicBusy, setMusicBusy] = useState<"upload" | "local" | "remove" | null>(null);
+  const [musicBusy, setMusicBusy] = useState<"upload" | "local" | "url" | "remove" | null>(null);
   const [beatBusy, setBeatBusy] = useState(false);
   const [beatError, setBeatError] = useState<string | null>(null);
   const [beatPlan, setBeatPlan] = useState<BeatPlanResponse | null>(null);
@@ -226,11 +232,34 @@ export function ExportModal({
       if (entry) {
         setBeatPlan(null);
         setBeatError(null);
+        setMusicUrlError(null);
+        setStartNotice(null);
       }
     } finally {
       setMusicBusy(null);
       if (musicInputRef.current) musicInputRef.current.value = "";
     }
+  };
+
+  const handleMusicDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (musicBusy || exporting) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    setMusicDragOver(true);
+  };
+
+  const handleMusicDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    const related = event.relatedTarget as Node | null;
+    if (related && event.currentTarget.contains(related)) return;
+    setMusicDragOver(false);
+  };
+
+  const handleMusicDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setMusicDragOver(false);
+    if (musicBusy || exporting) return;
+    const file = event.dataTransfer.files?.[0];
+    if (file) void handleMusicUpload(file);
   };
 
   const handleLocalMusic = async () => {
@@ -242,10 +271,54 @@ export function ExportModal({
       if (entry) {
         setBeatPlan(null);
         setBeatError(null);
+        setMusicUrlError(null);
+        setStartNotice(null);
       }
     } finally {
       setMusicBusy(null);
     }
+  };
+
+  const handleLoadMusicFromUrl = async () => {
+    const raw = musicUrl.trim();
+    if (!raw || musicBusy) return;
+    setMusicBusy("url");
+    setMusicUrlError(null);
+    try {
+      const res = await loadProjectMusicFromUrl(projectId, raw);
+      if (res.music) {
+        onMusicChanged(res.music);
+        setBeatPlan(null);
+        setBeatError(null);
+        setStartNotice(null);
+      }
+    } catch (err) {
+      setMusicUrlError(errorMessage(err));
+    } finally {
+      setMusicBusy(null);
+    }
+  };
+
+  const handleUsePreviewPosition = () => {
+    const audio = musicAudioRef.current;
+    const position =
+      audio && Number.isFinite(audio.currentTime) ? Math.max(0, audio.currentTime) : 0;
+    const rounded = Math.round(position * 10) / 10;
+    onSettingsChange({ music_start: rounded });
+    setStartNotice(`Music start offset set to ${formatClock(rounded, true)}.`);
+  };
+
+  const handlePreviewFromStartOffset = () => {
+    const audio = musicAudioRef.current;
+    if (!audio) return;
+    const offset = Math.max(0, settings.music_start);
+    try {
+      audio.currentTime = offset;
+    } catch {
+      // Metadata may not be loaded yet.
+    }
+    void audio.play().catch(() => undefined);
+    setStartNotice(`Previewing music from ${offset.toFixed(1)}s.`);
   };
 
   const handleRemoveMusic = async () => {
@@ -255,6 +328,7 @@ export function ExportModal({
       await onRemoveMusic();
       setBeatPlan(null);
       setBeatError(null);
+      setStartNotice(null);
     } finally {
       setMusicBusy(null);
     }
@@ -286,6 +360,17 @@ export function ExportModal({
   };
 
   const detectedBpm = beatPlan?.analysis.bpm ?? music?.analysis?.bpm ?? null;
+  const musicPreviewUrl = music?.preview_url || music?.url || "";
+  const musicDuration = music?.duration ?? music?.analysis?.duration ?? 0;
+  const musicTitle = music?.title || music?.filename || "";
+  const musicArtist = music?.artist || music?.channel || "";
+  const musicSourceLabel =
+    music?.source === "upload"
+      ? "Uploaded"
+      : music?.source === "youtube"
+        ? "YouTube / YT Music"
+        : "Local file";
+  const maxMusicStart = Math.max(300, Math.ceil(musicDuration || 0));
   const modalTitle = merged ? "Compile Selected Clips" : "Export clips";
   const modalSubtitle = `${included.length === 1 ? "1 clip" : `${included.length} clips`} · ${formatDuration(
     totalDuration,
@@ -757,88 +842,247 @@ export function ExportModal({
                 }}
               />
 
-              {music ? (
-                <div className="flex items-center gap-2 rounded-lg border border-white/[0.07] bg-black/25 px-2.5 py-2">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent-soft">
-                    <Music className="h-4 w-4" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[11px] font-medium text-slate-100" title={music.filename}>
-                      {music.filename}
-                    </div>
-                    <div className="mt-0.5 flex flex-wrap gap-x-2 text-[10px] text-slate-500">
-                      <span>{music.source === "upload" ? "Uploaded" : "Local file"}</span>
-                      {typeof music.size === "number" && music.size > 0 && (
-                        <span>{formatBytes(music.size)}</span>
+              <SegmentedControl<"url" | "local">
+                className="w-full [&>button]:flex-1 [&>button]:justify-center"
+                size="sm"
+                value={musicTab}
+                disabled={!!musicBusy || exporting}
+                onChange={setMusicTab}
+                options={[
+                  {
+                    value: "url",
+                    label: (
+                      <>
+                        <Link2 className="h-3 w-3" />
+                        YouTube / YT Music URL
+                      </>
+                    ),
+                  },
+                  {
+                    value: "local",
+                    label: (
+                      <>
+                        <FolderOpen className="h-3 w-3" />
+                        Local File
+                      </>
+                    ),
+                  },
+                ]}
+              />
+
+              {musicTab === "url" ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={musicUrl}
+                      onChange={(event) => {
+                        setMusicUrl(event.target.value);
+                        if (musicUrlError) setMusicUrlError(null);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          void handleLoadMusicFromUrl();
+                        }
+                      }}
+                      disabled={!!musicBusy || exporting}
+                      spellCheck={false}
+                      placeholder="https://music.youtube.com/watch?v=..."
+                      className="input min-w-0 flex-1 px-2 py-1.5 font-mono text-[11px]"
+                      aria-label="YouTube or YouTube Music URL"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadMusicFromUrl()}
+                      disabled={!musicUrl.trim() || !!musicBusy || exporting}
+                      className="btn-primary shrink-0 px-2.5 py-1.5 text-[11px]"
+                      title="Download only this song's audio (no playlist) and use it as background music"
+                    >
+                      {musicBusy === "url" ? (
+                        <Spinner className="h-3.5 w-3.5" />
+                      ) : (
+                        <Link2 className="h-3.5 w-3.5" />
                       )}
-                      {music.analysis?.bpm ? <span>{music.analysis.bpm} BPM</span> : null}
-                      {music.exists === false && <span className="text-rose-300">file missing</span>}
-                    </div>
+                      {musicBusy === "url" ? "Loading…" : "Load Music"}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleRemoveMusic()}
-                    disabled={!!musicBusy || exporting}
-                    className="rounded-md p-1.5 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
-                    title="Remove background music"
-                    aria-label="Remove background music"
-                  >
-                    {musicBusy === "remove" ? (
-                      <Spinner className="h-3.5 w-3.5" />
-                    ) : (
-                      <Trash2 className="h-3.5 w-3.5" />
-                    )}
-                  </button>
+                  {musicBusy === "url" ? (
+                    <p className="text-[10px] leading-snug text-accent-soft">
+                      Downloading this single track as a 192 kbps MP3 and caching it in the project…
+                    </p>
+                  ) : (
+                    <p className="text-[10px] leading-snug text-slate-500">
+                      Accepts music.youtube.com, youtube.com and youtu.be links. Playlist parameters are
+                      stripped (--no-playlist), so only the one song is downloaded and cached by video id.
+                    </p>
+                  )}
+                  {musicUrlError && (
+                    <p className="rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1.5 text-[10px] leading-snug text-rose-200">
+                      {musicUrlError}
+                    </p>
+                  )}
                 </div>
               ) : (
-                <div className="rounded-lg border border-dashed border-white/10 bg-black/20 px-2.5 py-2 text-[10px] leading-relaxed text-slate-500">
-                  No background music yet. Upload an .mp3 / .wav / .m4a file or point to a local file.
+                <div className="space-y-2">
+                  <div
+                    onDragOver={handleMusicDragOver}
+                    onDragLeave={handleMusicDragLeave}
+                    onDrop={handleMusicDrop}
+                    className={cn(
+                      "rounded-lg border border-dashed px-2.5 py-2 transition-colors",
+                      musicDragOver
+                        ? "border-accent/70 bg-accent/[0.08]"
+                        : "border-white/10 bg-black/20",
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => musicInputRef.current?.click()}
+                        disabled={!!musicBusy || exporting}
+                        className="btn-secondary px-2.5 py-1.5 text-[11px]"
+                      >
+                        {musicBusy === "upload" ? (
+                          <Spinner className="h-3.5 w-3.5" />
+                        ) : (
+                          <Upload className="h-3.5 w-3.5" />
+                        )}
+                        Upload music
+                      </button>
+                      <span className="text-[10px] text-slate-500">
+                        .mp3 · .wav · .m4a — or drop a file here
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={localMusicPath}
+                      onChange={(event) => setLocalMusicPath(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          void handleLocalMusic();
+                        }
+                      }}
+                      disabled={!!musicBusy || exporting}
+                      spellCheck={false}
+                      placeholder="Local path: C:\Music\track.mp3"
+                      className="input min-w-0 flex-1 px-2 py-1.5 font-mono text-[11px]"
+                      aria-label="Local background music path"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleLocalMusic()}
+                      disabled={!localMusicPath.trim() || !!musicBusy || exporting}
+                      className="btn-secondary shrink-0 px-2.5 py-1.5 text-[11px]"
+                      title="Use this local audio file (mp3, wav, m4a)"
+                    >
+                      {musicBusy === "local" ? (
+                        <Spinner className="h-3.5 w-3.5" />
+                      ) : (
+                        <Link2 className="h-3.5 w-3.5" />
+                      )}
+                      Use local
+                    </button>
+                  </div>
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => musicInputRef.current?.click()}
-                  disabled={!!musicBusy || exporting}
-                  className="btn-secondary px-2.5 py-1.5 text-[11px]"
-                >
-                  {musicBusy === "upload" ? (
-                    <Spinner className="h-3.5 w-3.5" />
-                  ) : (
-                    <Upload className="h-3.5 w-3.5" />
+              {music ? (
+                <div className="space-y-2 rounded-lg border border-white/[0.07] bg-black/25 px-2.5 py-2">
+                  <div className="flex items-center gap-2">
+                    {music.thumbnail ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={music.thumbnail}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="h-11 w-11 shrink-0 rounded-lg object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent-soft">
+                        <Music className="h-4 w-4" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[11px] font-medium text-slate-100" title={musicTitle}>
+                        {musicTitle}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-slate-500">
+                        <span>{musicSourceLabel}</span>
+                        {musicArtist && (
+                          <span className="max-w-[180px] truncate" title={musicArtist}>
+                            {musicArtist}
+                          </span>
+                        )}
+                        {musicDuration > 0 && <span>{formatDuration(musicDuration)}</span>}
+                        {detectedBpm ? (
+                          <span className="font-medium text-accent-soft">
+                            {Math.round(detectedBpm * 10) / 10} BPM
+                          </span>
+                        ) : analyzingMusic ? (
+                          <span>Detecting BPM…</span>
+                        ) : null}
+                        {music.exists === false && <span className="text-rose-300">file missing</span>}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveMusic()}
+                      disabled={!!musicBusy || exporting}
+                      className="rounded-md p-1.5 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-40"
+                      title="Remove background music"
+                      aria-label="Remove background music"
+                    >
+                      {musicBusy === "remove" ? (
+                        <Spinner className="h-3.5 w-3.5" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                  {music.exists !== false && musicPreviewUrl && (
+                    <div className="space-y-1.5">
+                      <audio
+                        key={musicPreviewUrl}
+                        ref={musicAudioRef}
+                        src={musicPreviewUrl}
+                        controls
+                        preload="metadata"
+                        className="h-8 w-full"
+                      />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleUsePreviewPosition}
+                          disabled={exporting}
+                          className="btn-secondary px-2 py-1 text-[10px]"
+                          title="Use the audio preview player's current playhead as the music start offset"
+                        >
+                          Use preview position as start offset
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handlePreviewFromStartOffset}
+                          disabled={exporting}
+                          className="btn-secondary px-2 py-1 text-[10px]"
+                          title="Seek the audio preview player to the configured music start offset"
+                        >
+                          Preview from {settings.music_start.toFixed(1)}s
+                        </button>
+                      </div>
+                      {startNotice && (
+                        <p className="text-[10px] leading-snug text-emerald-300">{startNotice}</p>
+                      )}
+                    </div>
                   )}
-                  Upload music
-                </button>
-                <span className="text-[10px] text-slate-500">.mp3 · .wav · .m4a</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <input
-                  value={localMusicPath}
-                  onChange={(event) => setLocalMusicPath(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      void handleLocalMusic();
-                    }
-                  }}
-                  disabled={!!musicBusy || exporting}
-                  spellCheck={false}
-                  placeholder="Local path: C:\Music\track.mp3"
-                  className="input min-w-0 flex-1 px-2 py-1.5 font-mono text-[11px]"
-                  aria-label="Local background music path"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleLocalMusic()}
-                  disabled={!localMusicPath.trim() || !!musicBusy || exporting}
-                  className="btn-secondary shrink-0 px-2.5 py-1.5 text-[11px]"
-                  title="Use this local audio file (mp3, wav, m4a)"
-                >
-                  {musicBusy === "local" ? <Spinner className="h-3.5 w-3.5" /> : <Link2 className="h-3.5 w-3.5" />}
-                  Use local
-                </button>
-              </div>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-white/10 bg-black/20 px-2.5 py-2 text-[10px] leading-relaxed text-slate-500">
+                  No background music yet. Paste a YouTube / YouTube Music URL above and click Load Music,
+                  or switch to Local File to upload or point to a local file.
+                </div>
+              )}
 
               <div className="h-px bg-white/5" />
 
@@ -874,7 +1118,7 @@ export function ExportModal({
               <Slider
                 label="Music start offset"
                 min={0}
-                max={300}
+                max={maxMusicStart}
                 step={0.5}
                 value={settings.music_start}
                 display={`${settings.music_start.toFixed(1)}s`}

@@ -1,16 +1,23 @@
-"""Background music endpoints: upload, local file pick, streaming analysis and beat plans."""
+"""Background music endpoints: upload/local/YouTube URLs, streaming, analysis and beat plans."""
 from __future__ import annotations
 
 import re
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from services.beat_sync import DEFAULT_TOLERANCE, analyze_music, plan_beat_sync
+from services.downloader import (
+    DownloadError,
+    download_music_track,
+    normalize_music_url,
+    youtube_video_id,
+)
 from services.projects import (
     AUDIO_ONLY_SUFFIXES,
     clip_source_bounds,
@@ -58,12 +65,39 @@ def serialize_music(project: dict[str, Any]) -> dict[str, Any] | None:
     path = music_path_for(project)
     item = dict(meta)
     item["exists"] = path is not None
-    item["url"] = f"/api/projects/{project['id']}/music/stream" if path is not None else ""
+    stream_url = f"/api/projects/{project['id']}/music/stream" if path is not None else ""
+    item["url"] = stream_url
+    filename = str(item.get("filename") or (path.name if path is not None else ""))
+    if filename:
+        item["preview_url"] = (
+            f"/api/projects/{project['id']}/music/{quote(filename)}"
+            if path is not None
+            else ""
+        )
+    else:
+        item["preview_url"] = stream_url
+    if path is not None:
+        item["file_path"] = str(path)
+    if not item.get("title"):
+        fallback = str(item.get("original_name") or filename or "Background music")
+        item["title"] = Path(fallback).stem or fallback
+    if item.get("duration") is None:
+        analysis = item.get("analysis")
+        if isinstance(analysis, dict) and analysis.get("duration"):
+            item["duration"] = analysis.get("duration")
+    if not item.get("artist"):
+        item["artist"] = ""
+    if not item.get("channel"):
+        item["channel"] = item.get("artist") or ""
     return item
 
 
 class LocalMusicRequest(BaseModel):
     path: str
+
+
+class MusicFromUrlRequest(BaseModel):
+    url: str
 
 
 class MusicAnalyzeRequest(BaseModel):
@@ -181,6 +215,70 @@ def pick_local_music(project_id: str, payload: LocalMusicRequest) -> dict[str, A
 
     project = mutate_project(project_id, _apply)
     return {"project_id": project_id, "music": serialize_music(project)}
+
+
+@router.post("/from-url")
+def load_music_from_url(project_id: str, payload: MusicFromUrlRequest) -> dict[str, Any]:
+    """Download a single YouTube / YouTube Music track into the project's music cache."""
+    _require(project_id)
+    raw_url = (payload.url or "").strip()
+    if not raw_url:
+        raise HTTPException(status_code=400, detail="Paste a YouTube or YouTube Music URL.")
+    try:
+        canonical = normalize_music_url(raw_url)
+        video_id = youtube_video_id(canonical)
+        if not video_id:
+            raise DownloadError("Could not determine the YouTube track id from this URL.")
+        music_dir = project_dir(project_id) / "music"
+        path, track = download_music_track(canonical, music_dir, video_id=video_id)
+    except DownloadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save background music: {exc}"
+        ) from exc
+    if not path.is_file() or path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=500, detail="Background music download produced an empty file."
+        )
+
+    meta = {
+        "source": "youtube",
+        "filename": path.name,
+        "original_name": path.name,
+        "file": f"music/{path.name}",
+        "video_id": video_id,
+        "title": track.get("title") or video_id,
+        "artist": track.get("artist") or track.get("channel") or "",
+        "channel": track.get("channel") or track.get("artist") or "",
+        "duration": track.get("duration"),
+        "thumbnail": track.get("thumbnail"),
+        "source_url": canonical,
+        "web_url": track.get("webpage_url") or canonical,
+        "size": path.stat().st_size,
+        "uploaded_at": now_iso(),
+        "analysis": None,
+    }
+
+    def _apply(p: dict[str, Any]) -> dict[str, Any]:
+        p["music"] = meta
+        return p
+
+    project = mutate_project(project_id, _apply)
+    serialized = serialize_music(project) or {}
+    track_payload = {
+        "video_id": video_id,
+        "title": serialized.get("title"),
+        "artist": serialized.get("artist"),
+        "channel": serialized.get("channel"),
+        "duration": serialized.get("duration"),
+        "thumbnail": serialized.get("thumbnail"),
+        "file_path": serialized.get("file_path"),
+        "preview_url": serialized.get("preview_url"),
+        "url": serialized.get("preview_url") or serialized.get("url"),
+        "webpage_url": serialized.get("web_url"),
+    }
+    return {"project_id": project_id, "music": serialized, "track": track_payload}
 
 
 @router.delete("")
@@ -351,3 +449,28 @@ def preview_beat_plan(project_id: str, payload: BeatPlanRequest) -> dict[str, An
         "plan": plan,
         "music": serialize_music(project),
     }
+
+
+@router.api_route("/{filename}", methods=["GET", "HEAD"])
+def stream_music_file(project_id: str, filename: str, request: Request) -> Response:
+    """Serve a cached/downloaded music file from ``workspace/<id>/music/<filename>``."""
+    _require(project_id)
+    name = (filename or "").strip()
+    if not name or Path(name).name != name or name in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid music filename.")
+    root = (project_dir(project_id) / "music").resolve()
+    try:
+        candidate = (root / name).resolve()
+        candidate.relative_to(root)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid music filename.") from exc
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Music file not found.")
+    suffix = candidate.suffix.lower()
+    if suffix not in AUDIO_ONLY_SUFFIXES:
+        raise HTTPException(status_code=400, detail="Unsupported music format.")
+    from routers.projects import stream_file_with_ranges
+
+    return stream_file_with_ranges(
+        request, candidate, MUSIC_MEDIA_TYPES.get(suffix, "application/octet-stream")
+    )

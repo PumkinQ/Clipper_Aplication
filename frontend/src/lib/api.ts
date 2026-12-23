@@ -418,6 +418,32 @@ export function setLocalProjectMusic(
   });
 }
 
+export function loadProjectMusicFromUrl(
+  projectId: string,
+  url: string,
+): Promise<{
+  project_id: string;
+  music: ProjectMusicEntry | null;
+  track?: {
+    video_id?: string;
+    title?: string;
+    artist?: string;
+    channel?: string;
+    duration?: number | null;
+    thumbnail?: string | null;
+    file_path?: string;
+    preview_url?: string;
+    url?: string;
+    webpage_url?: string;
+  };
+}> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/music/from-url`, {
+    method: "POST",
+    body: JSON.stringify({ url }),
+    timeoutMs: 240_000,
+  });
+}
+
 export function analyzeProjectMusic(
   projectId: string,
 ): Promise<{ project_id: string; analysis: MusicAnalysis; music: ProjectMusicEntry | null }> {

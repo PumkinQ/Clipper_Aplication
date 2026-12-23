@@ -206,7 +206,7 @@ export interface MusicAnalysis {
 }
 
 export interface ProjectMusicEntry {
-  source: "upload" | "local";
+  source: "upload" | "local" | "youtube";
   filename: string;
   original_name?: string;
   file?: string;
@@ -216,6 +216,16 @@ export interface ProjectMusicEntry {
   analysis?: MusicAnalysis | null;
   exists?: boolean;
   url?: string;
+  preview_url?: string;
+  title?: string;
+  artist?: string;
+  channel?: string;
+  duration?: number | null;
+  thumbnail?: string | null;
+  video_id?: string;
+  source_url?: string;
+  web_url?: string;
+  file_path?: string;
 }
 
 export interface BeatSyncClipPlan {
