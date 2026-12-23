@@ -34,6 +34,7 @@ import {
   listExports,
   openExportFolder,
   patchClip,
+  prefetchClipPreview,
   redetectHighlights,
   reorderClips,
   requestSubtitles,
@@ -372,6 +373,8 @@ export function Editor({ projectId }: { projectId: string }) {
   );
   const selectedCaption: CaptionDoc | undefined = selectedClipId ? captions[selectedClipId] : undefined;
   const selectedClipCount = useMemo(() => clips.filter((clip) => clip.selected).length, [clips]);
+  const analysisOnlyYoutube =
+    !!project && project.source_type === "youtube" && !project.has_source_video;
   const gaps = useMemo(
     () => freeGaps(clips, project?.duration ?? 0),
     [clips, project?.duration],
@@ -396,6 +399,19 @@ export function Editor({ projectId }: { projectId: string }) {
     setCurrentTime(next ? next.start : 0);
     setPlaying(false);
   }, [project, clips, selectedClipId]);
+
+  // Warm Clip N+1's 360p preview cache once Clip N has loaded so the next click
+  // plays instantly from the local cache.
+  const prefetchNextClip = useCallback(() => {
+    if (!analysisOnlyYoutube || !project || !selectedClip) return;
+    const ordered = [...clips].sort((a, b) => a.start - b.start);
+    const index = ordered.findIndex((clip) => clip.id === selectedClip.id);
+    const nextClip = index >= 0 ? ordered[index + 1] : null;
+    if (!nextClip) return;
+    void prefetchClipPreview(project.id, nextClip.id).catch(() => {
+      // Prefetch is best-effort; the video request will surface any real error.
+    });
+  }, [analysisOnlyYoutube, project, clips, selectedClip]);
 
   // Space toggles playback when focus is not in a form control or dialog.
   useEffect(() => {
@@ -1314,7 +1330,6 @@ export function Editor({ projectId }: { projectId: string }) {
   const exportMessage = exportJob?.message ?? "";
   const heatmapAvailable = (project.heatmap?.length ?? 0) > 0;
   const youtubeId = youtubeIdFor(project);
-  const analysisOnlyYoutube = project.source_type === "youtube" && !project.has_source_video;
   const sourceMissing = project.has_source_video === false && !analysisOnlyYoutube;
   const downloadedClipCount = analysisOnlyYoutube
     ? clips.filter((clip) => sectionCoversClip(project, clip)).length
@@ -1435,8 +1450,8 @@ export function Editor({ projectId }: { projectId: string }) {
               <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-sky-500/25 bg-sky-500/[0.08] px-3 py-2 text-[11px] leading-snug text-sky-200">
                 <Youtube className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  Analyze-first mode: preview streams from YouTube, and only the clip ranges you export are
-                  downloaded in full quality.
+                  Analyze-first mode: each clip preview plays from a fast cached 360p local copy (±10 s
+                  buffer), and only the clip ranges you export are downloaded in full quality.
                 </span>
                 <span className="ml-auto rounded-full bg-black/25 px-2 py-0.5 font-mono text-[10px]">
                   {downloadedClipCount}/{clips.length} sections saved
@@ -1477,6 +1492,7 @@ export function Editor({ projectId }: { projectId: string }) {
               }}
               onCaptureFrame={(time) => void handleCaptureFrame(time)}
               capturingFrame={capturingFrame}
+              onMediaReady={prefetchNextClip}
               peaks={peaks}
               clips={clips}
               onSeek={handleSeek}

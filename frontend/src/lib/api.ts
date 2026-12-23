@@ -370,6 +370,17 @@ export function deleteClip(projectId: string, clipId: string): Promise<{ clips: 
   });
 }
 
+/** Warm the backend's 360p clip preview cache without blocking the UI. */
+export function prefetchClipPreview(
+  projectId: string,
+  clipId: string,
+): Promise<{ queued: boolean; cached: boolean }> {
+  return request(
+    `/api/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/prefetch-preview`,
+    { method: "POST", timeoutMs: 8_000 },
+  );
+}
+
 export function reorderClips(projectId: string, clipIds: string[]): Promise<{ clips: Clip[] }> {
   return request(`/api/projects/${encodeURIComponent(projectId)}/clips/reorder`, {
     method: "POST",

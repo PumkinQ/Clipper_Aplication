@@ -357,13 +357,17 @@ function pythonCandidates() {
 
 function canRunBackendWith(candidate) {
   if (path.isAbsolute(candidate) && !fs.existsSync(candidate)) return false;
+  // find_spec avoids importing FastAPI/uvicorn (~1.5 s); the real import
+  // happens once when uvicorn starts the backend.
   const probe = spawnSync(
     candidate,
-    ["-c", "import fastapi, uvicorn, multipart; print('clipper-backend-ok')"],
+    [
+      "-c",
+      "import importlib.util as u, sys; sys.exit(0 if all(u.find_spec(m) for m in ('fastapi', 'uvicorn', 'multipart')) else 1)",
+    ],
     { encoding: "utf8", timeout: 20000, windowsHide: true },
   );
-  if (probe.error || probe.status !== 0) return false;
-  return `${probe.stdout || ""}`.includes("clipper-backend-ok");
+  return !probe.error && probe.status === 0;
 }
 
 function findPython() {
@@ -477,7 +481,7 @@ async function startBackend(attempt) {
       }
     }
     // eslint-disable-next-line no-await-in-loop
-    await sleep(450);
+    await sleep(100);
   }
   throw new Error(
     "The backend did not become ready within 90 seconds. Check the log for Python errors or a stuck import.",
@@ -592,7 +596,7 @@ async function startFrontend(attempt) {
       return url;
     }
     // eslint-disable-next-line no-await-in-loop
-    await sleep(400);
+    await sleep(100);
   }
   throw new Error("The frontend did not respond within 60 seconds. Check the log for Next.js errors.");
 }
@@ -751,9 +755,9 @@ async function startApplication() {
   writeLog(`[desktop] Starting Clipper Aplication ${app.getVersion()} (packaged=${IS_PACKAGED})`);
 
   try {
-    await startBackend(attempt);
-    if (attempt !== startAttempt || isQuitting) return;
-    const appUrl = await startFrontend(attempt);
+    // Start the backend and the standalone frontend server simultaneously so
+    // total launch time is the slower of the two, not their sum.
+    const [, appUrl] = await Promise.all([startBackend(attempt), startFrontend(attempt)]);
     if (attempt !== startAttempt || isQuitting) return;
     startupComplete = true;
     createMainWindow(appUrl);

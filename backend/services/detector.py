@@ -25,9 +25,7 @@ import re
 import uuid
 from typing import Any, Literal
 
-import numpy as np
 from pydantic import BaseModel, Field, field_validator
-from scipy.signal import find_peaks
 
 from services.waveform import read_mono_audio
 
@@ -222,8 +220,10 @@ def _select_candidates(
 
 
 # --------------------------------------------------------------------- envelopes
-def _smooth(values: np.ndarray, window: int) -> np.ndarray:
+def _smooth(values: Any, window: int) -> Any:
     """Edge-padded moving average."""
+    import numpy as np
+
     window = max(1, int(window))
     if window <= 1 or len(values) == 0:
         return values.astype(np.float64, copy=True)
@@ -235,28 +235,44 @@ def _smooth(values: np.ndarray, window: int) -> np.ndarray:
     return np.convolve(padded, kernel, mode="valid")
 
 
-def _rolling_db(samples: np.ndarray, sr: int, hop_sec: float = HOP_SEC, win_sec: float = WIN_SEC) -> tuple[np.ndarray, np.ndarray]:
-    """Return (frame_center_times, rolling RMS dB) arrays."""
+def _rolling_db(samples: Any, sr: int, hop_sec: float = HOP_SEC, win_sec: float = WIN_SEC) -> tuple[Any, Any]:
+    """Return (frame_center_times, rolling RMS dB) arrays (fast block-power path)."""
+    import numpy as np
+
     hop = max(1, int(round(hop_sec * sr)))
     win = max(hop, int(round(win_sec * sr)))
     n = len(samples)
     if n == 0:
         return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
-    if n < win:
-        samples = np.pad(samples, (0, win - n))
-        n = win
-    energy = np.square(samples.astype(np.float64))
-    csum = np.concatenate([[0.0], np.cumsum(energy)])
-    starts = np.arange(0, n - win + 1, hop, dtype=np.int64)
-    ends = starts + win
-    mean_sq = np.maximum((csum[ends] - csum[starts]) / float(win), 1e-12)
+    audio = np.asarray(samples, dtype=np.float32).reshape(-1)
+    # Pad the tail so the samples split into complete hop-sized blocks.
+    n_hops = max(1, int(math.ceil(n / float(hop))))
+    padded_len = n_hops * hop
+    if padded_len != n:
+        audio = np.pad(audio, (0, padded_len - n))
+    blocks = audio.reshape(n_hops, hop)
+    # Mean square per hop block without materialising a squared copy.
+    power = np.einsum("ij,ij->i", blocks, blocks, dtype=np.float64) / float(hop)
+    win_hops = max(1, int(round(win / float(hop))))
+    if n_hops < win_hops:
+        power = np.pad(power, (0, win_hops - n_hops), mode="constant")
+        n_hops = win_hops
+    csum = np.concatenate([[0.0], np.cumsum(power)])
+    starts = np.arange(0, n_hops - win_hops + 1, dtype=np.int64)
+    mean_sq = np.maximum((csum[starts + win_hops] - csum[starts]) / float(win_hops), 1e-12)
     db = 20.0 * np.log10(np.sqrt(mean_sq) + 1e-6)
-    times = (starts + win / 2.0) / float(sr)
-    return times, db
+    frame_count = len(starts)
+    total_samples = min(padded_len, n) if padded_len == n else n
+    centers = (starts * hop + min(win, padded_len) / 2.0) / float(sr)
+    if frame_count and total_samples:
+        centers = np.minimum(centers, total_samples / float(sr))
+    return centers.astype(np.float64), db
 
 
-def audio_activity(samples: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def audio_activity(samples: Any, sr: int) -> tuple[Any, Any, Any]:
     """Compute frame times, activity z-scores and smoothed dB envelope."""
+    import numpy as np
+
     times, db = _rolling_db(samples, sr)
     if len(db) == 0:
         return times, db, db
@@ -281,8 +297,10 @@ def audio_activity(samples: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray
 
 
 # --------------------------------------------------------------------- heatmap
-def heat_curve_for(heatmap: list[dict[str, Any]] | None, duration: float, sr: int = 16000) -> tuple[np.ndarray, np.ndarray] | None:
+def heat_curve_for(heatmap: list[dict[str, Any]] | None, duration: float, sr: int = 16000) -> tuple[Any, Any] | None:
     """Rasterize YouTube heatmap cells into a 0..1 curve sampled every HOP_SEC."""
+    import numpy as np
+
     if not heatmap or duration <= 0:
         return None
     bins = max(1, int(math.ceil(duration / HOP_SEC)))
@@ -312,7 +330,7 @@ def heat_curve_for(heatmap: list[dict[str, Any]] | None, duration: float, sr: in
     return times, curve
 
 
-def _heat_at(times: np.ndarray, curve: np.ndarray, t: float) -> float:
+def _heat_at(times: Any, curve: Any, t: float) -> float:
     if len(curve) == 0:
         return 0.0
     idx = int(round(t / HOP_SEC - 0.5))
@@ -328,7 +346,12 @@ def detect_highlights(
     heatmap: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Detect highlight candidates from an analysis WAV. Returns result payload + clips."""
-    samples, sr = read_mono_audio(audio_path, target_sr=16000)
+    import numpy as np
+    from scipy.signal import find_peaks
+
+    # 8 kHz mono is plenty for the 0.25 s / 1 s RMS energy envelope and decodes
+    # a 2.5-hour video in ~1-2 s through the FFmpeg pipe.
+    samples, sr = read_mono_audio(audio_path, target_sr=8000)
     if duration <= 0:
         duration = len(samples) / float(sr)
     if duration <= 0 or len(samples) == 0:

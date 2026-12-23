@@ -28,12 +28,12 @@ import { SegmentedControl, Slider, Spinner, Toggle } from "./ui";
 
 const MIN_CLIP_LENGTH = 0.5;
 /** Mirrors backend PREVIEW_BUFFER_SECONDS for /clips/{id}/preview.mp4. */
-const CLIP_PREVIEW_BUFFER_SECONDS = 15;
+const CLIP_PREVIEW_BUFFER_SECONDS = 10;
 
-interface ClipFallback {
+interface ClipPreview {
   clipId: string;
   clipKey: string;
-  /** Source-timeline time where the downloaded section file starts (0 at media time 0). */
+  /** Source-timeline time where the cached section file starts (0 at media time 0). */
   offset: number;
   src: string;
 }
@@ -42,13 +42,37 @@ function clipKeyOf(clip: Clip | null): string {
   return clip ? `${clip.id}:${clip.start}:${clip.end}` : "";
 }
 
-function makeClipFallback(projectId: string, clip: Clip): ClipFallback {
+function makeClipPreview(projectId: string, clip: Clip): ClipPreview {
   return {
     clipId: clip.id,
     clipKey: clipKeyOf(clip),
     offset: Math.max(0, clip.start - CLIP_PREVIEW_BUFFER_SECONDS),
     src: `/api/projects/${projectId}/clips/${encodeURIComponent(clip.id)}/preview.mp4?v=${Math.round(clip.start * 1000)}-${Math.round(clip.end * 1000)}`,
   };
+}
+
+/** Ask the backend why a preview request failed by reading the Range response JSON. */
+async function probePreviewError(src: string, signal: AbortSignal): Promise<string | null> {
+  try {
+    const response = await fetch(src, {
+      method: "GET",
+      headers: { Range: "bytes=0-0" },
+      cache: "no-store",
+      signal,
+    });
+    if (response.ok) return null;
+    const text = await response.text();
+    try {
+      const data = JSON.parse(text) as { detail?: unknown };
+      const detail = data?.detail;
+      if (typeof detail === "string" && detail.trim()) return detail;
+    } catch {
+      // Non-JSON body: fall through to the HTTP status.
+    }
+    return `Preview request failed (${response.status}).`;
+  } catch {
+    return null;
+  }
 }
 
 function greatestCommonDivisor(a: number, b: number): number {
@@ -104,13 +128,15 @@ export interface PreviewProps {
   /** Capture the exact paused frame for the Thumbnail generator. */
   onCaptureFrame?: (time?: number) => void;
   capturingFrame?: boolean;
+  /** Fires once the current preview source has metadata (used to prefetch Clip N+1). */
+  onMediaReady?: () => void;
   // timeline
   peaks: number[] | null;
   clips: Clip[];
   onSeek: (time: number) => void;
   onSelectClip: (clipId: string) => void;
   onTrimClip: (clipId: string, start: number, end: number) => Promise<boolean>;
-  /** Analyze-first YouTube project: stream through the backend proxy (with clip-section fallback). */
+  /** Analyze-first YouTube project: play a local cached 360p section per clip. */
   previewStream?: boolean;
   /** Used only for the "Open on YouTube" link in the error overlay. */
   youtubeId?: string | null;
@@ -146,6 +172,7 @@ export function Preview({
   onSetClipEnd,
   onCaptureFrame,
   capturingFrame = false,
+  onMediaReady,
   peaks,
   clips,
   onSeek,
@@ -157,24 +184,22 @@ export function Preview({
   const [stageAreaRef, stageArea] = useElementSize<HTMLDivElement>();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const usePreviewStream = previewStream;
-  const [streamUnavailable, setStreamUnavailable] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [mediaReady, setMediaReady] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
+  const errorProbeRef = useRef<AbortController | null>(null);
 
   const selectedClipKey = clipKeyOf(selectedClip);
-  const activeFallback = useMemo(
+  const clipPreview = useMemo(
     () =>
-      usePreviewStream && streamUnavailable && selectedClip
-        ? makeClipFallback(projectId, selectedClip)
-        : null,
-    [projectId, selectedClip, streamUnavailable, usePreviewStream],
+      usePreviewStream && selectedClip ? makeClipPreview(projectId, selectedClip) : null,
+    [projectId, selectedClip, usePreviewStream],
   );
-  const offset = activeFallback ? activeFallback.offset : 0;
-  const mediaSrc = activeFallback
-    ? activeFallback.src
+  const offset = clipPreview ? clipPreview.offset : 0;
+  const mediaSrc = clipPreview
+    ? clipPreview.src
     : usePreviewStream
-      ? `/api/projects/${projectId}/preview-stream`
+      ? ""
       : `/api/projects/${projectId}/video`;
 
   // Latest values for the rAF clock loop and event handlers.
@@ -192,6 +217,8 @@ export function Preview({
   onTimeChangeRef.current = onTimeChange;
   const onPlayingChangeRef = useRef(onPlayingChange);
   onPlayingChangeRef.current = onPlayingChange;
+  const onMediaReadyRef = useRef(onMediaReady);
+  onMediaReadyRef.current = onMediaReady;
 
   const srcW = width > 0 ? width : 1920;
   const srcH = height > 0 ? height : 1080;
@@ -205,24 +232,25 @@ export function Preview({
   const stageH = scale > 0 ? Math.max(1, Math.floor(outH * scale)) : 0;
   const measured = stageW > 0 && stageH > 0;
 
-  // Switching project or clip range clears any previous error and gives the
-  // progressive stream another chance.
+  // Switching project or clip range clears any previous error and lets the new
+  // clip preview request start fresh.
   useEffect(() => {
+    errorProbeRef.current?.abort();
+    errorProbeRef.current = null;
     setMediaError(null);
   }, [selectedClipKey, projectId]);
-
-  useEffect(() => {
-    setStreamUnavailable(false);
-  }, [projectId]);
 
   // Reset the loading indicator whenever the <video> source changes.
   useEffect(() => {
     setMediaReady(false);
   }, [mediaSrc, retryNonce]);
 
+  useEffect(() => () => errorProbeRef.current?.abort(), []);
+
   const handleLoadedMetadata = useCallback((event: SyntheticEvent<HTMLVideoElement>) => {
     const video = event.currentTarget;
     setMediaReady(true);
+    onMediaReadyRef.current?.();
     const maxMedia =
       Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
     const offsetNow = offsetRef.current;
@@ -256,30 +284,33 @@ export function Preview({
   }, []);
 
   const handleMediaError = useCallback(() => {
-    const clip = selectedClipRef.current;
-    if (usePreviewStream && clip && !streamUnavailable) {
-      // No progressive MP4 stream (or the proxy failed): switch to the
-      // on-demand ±15 s buffered 480p clip section served by the backend.
-      setStreamUnavailable(true);
-      setMediaError(null);
-      setMediaReady(false);
-      return;
-    }
     onPlayingChangeRef.current(false);
+    const clip = selectedClipRef.current;
     const code = videoRef.current?.error?.code;
     if (usePreviewStream) {
-      setMediaError(
-        clip
-          ? `Could not load the preview video${code ? ` (media error ${code})` : ""}.`
-          : "Could not load the preview stream. Select a clip to load its preview section.",
-      );
+      errorProbeRef.current?.abort();
+      if (!clip || !mediaSrc) {
+        setMediaError("Select a clip to load its 360p preview.");
+        return;
+      }
+      setMediaError(`Could not load the 360p clip preview${code ? ` (media error ${code})` : ""}.`);
+      // Fetch a single byte to read the backend's JSON `detail` (yt-dlp/FFmpeg
+      // errors, missing source URL, etc.) and show the real reason.
+      const controller = new AbortController();
+      errorProbeRef.current = controller;
+      const timer = window.setTimeout(() => controller.abort(), 20_000);
+      void probePreviewError(mediaSrc, controller.signal).then((detail) => {
+        window.clearTimeout(timer);
+        if (controller.signal.aborted || errorProbeRef.current !== controller) return;
+        if (detail) setMediaError(detail);
+      });
     } else {
       setMediaError(`Could not load the video file${code ? ` (media error ${code})` : ""}.`);
     }
-  }, [streamUnavailable, usePreviewStream]);
+  }, [mediaSrc, usePreviewStream]);
 
   const retryMedia = useCallback(() => {
-    setStreamUnavailable(false);
+    errorProbeRef.current?.abort();
     setMediaError(null);
     setMediaReady(false);
     setRetryNonce((value) => value + 1);
@@ -552,37 +583,54 @@ export function Preview({
               onClick={togglePlayback}
               role="presentation"
             >
-              <video
-                key={`${mediaSrc}#${retryNonce}`}
-                ref={videoRef}
-                src={mediaSrc}
-                poster={!activeFallback ? thumbnail || undefined : undefined}
-                preload="auto"
-                playsInline
-                crossOrigin="anonymous"
-                aria-label="Clip preview video"
-                className={cn(
-                  "absolute inset-0 h-full w-full",
-                  vertical && verticalFill === "crop" ? "object-cover" : "object-contain",
-                  blurred && "drop-shadow-[0_12px_50px_rgba(0,0,0,0.65)]",
-                )}
-                style={
-                  blurred
-                    ? { transform: foregroundTransform, transformOrigin: "center center" }
-                    : undefined
-                }
-                onLoadedMetadata={handleLoadedMetadata}
-                onCanPlay={() => setMediaReady(true)}
-                onEnded={handleEnded}
-                onError={handleMediaError}
-              />
+              {mediaSrc ? (
+                <video
+                  key={`${mediaSrc}#${retryNonce}`}
+                  ref={videoRef}
+                  src={mediaSrc}
+                  poster={!usePreviewStream ? thumbnail || undefined : undefined}
+                  preload="auto"
+                  playsInline
+                  crossOrigin="anonymous"
+                  aria-label="Clip preview video"
+                  className={cn(
+                    "absolute inset-0 h-full w-full",
+                    vertical && verticalFill === "crop" ? "object-cover" : "object-contain",
+                    blurred && "drop-shadow-[0_12px_50px_rgba(0,0,0,0.65)]",
+                  )}
+                  style={
+                    blurred
+                      ? { transform: foregroundTransform, transformOrigin: "center center" }
+                      : undefined
+                  }
+                  onLoadedMetadata={handleLoadedMetadata}
+                  onCanPlay={() => setMediaReady(true)}
+                  onEnded={handleEnded}
+                  onError={handleMediaError}
+                />
+              ) : (
+                <div className="absolute inset-0 flex items-center justify-center overflow-hidden">
+                  {thumbnail ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={thumbnail}
+                      alt=""
+                      aria-hidden
+                      className="h-full w-full object-cover opacity-40"
+                    />
+                  ) : (
+                    <div className="absolute inset-0 bg-gradient-to-br from-ink-700 via-ink-900 to-black" />
+                  )}
+                  <span className="relative rounded-lg bg-black/65 px-3 py-2 text-xs text-slate-300 backdrop-blur">
+                    Select a clip to load its 360p preview
+                  </span>
+                </div>
+              )}
 
-              {usePreviewStream && !mediaReady && !mediaError && (
+              {mediaSrc && !mediaReady && !mediaError && (
                 <div className="pointer-events-none absolute inset-0 z-[5] flex flex-col items-center justify-center gap-2 bg-ink-900/80 p-4 text-center text-xs text-slate-300">
                   <Spinner className="h-5 w-5" />
-                  {activeFallback
-                    ? "Preparing clip preview (480p, ±15 s buffer)…"
-                    : "Loading video stream…"}
+                  {usePreviewStream ? "Loading 360p clip preview..." : "Loading video..."}
                 </div>
               )}
 
@@ -626,9 +674,9 @@ export function Preview({
                 <span className="rounded-md bg-black/65 px-1.5 py-1 font-mono text-[10px] text-slate-200 backdrop-blur">
                   {formatClock(selectedClip.start, true)} → {formatClock(selectedClip.end, true)}
                 </span>
-                {activeFallback && (
+                {clipPreview && (
                   <span className="rounded-md bg-sky-500/25 px-1.5 py-1 text-[10px] font-medium text-sky-100 backdrop-blur">
-                    Clip preview
+                    360p clip cache
                   </span>
                 )}
                 {showCaptions && !captionSegments?.length && (

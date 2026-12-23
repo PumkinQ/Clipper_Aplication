@@ -30,14 +30,46 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-import numpy as np
-import requests
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+import importlib
 
-try:  # OpenCV gives us Laplacian sharpness and a reliable cutout fallback.
-    import cv2  # type: ignore
-except Exception:  # pragma: no cover - Pillow/numpy fallbacks cover this
-    cv2 = None
+
+class _LazyModule:
+    """Defer heavy imports (NumPy/Pillow/OpenCV/requests) until first use."""
+
+    def __init__(self, module_name: str) -> None:
+        object.__setattr__(self, "_module_name", module_name)
+        object.__setattr__(self, "_module", None)
+
+    def _load(self):
+        module = object.__getattribute__(self, "_module")
+        if module is None:
+            module = importlib.import_module(object.__getattribute__(self, "_module_name"))
+            object.__setattr__(self, "_module", module)
+        return module
+
+    def __getattr__(self, item: str):
+        return getattr(self._load(), item)
+
+    def __repr__(self) -> str:
+        return f"<lazy module {object.__getattribute__(self, '_module_name')}>"
+
+
+np = _LazyModule("numpy")
+requests = _LazyModule("requests")
+Image = _LazyModule("PIL.Image")
+ImageDraw = _LazyModule("PIL.ImageDraw")
+ImageEnhance = _LazyModule("PIL.ImageEnhance")
+ImageFilter = _LazyModule("PIL.ImageFilter")
+ImageFont = _LazyModule("PIL.ImageFont")
+ImageOps = _LazyModule("PIL.ImageOps")
+
+def _get_cv2():
+    """Import OpenCV lazily (it adds ~50-100 ms to backend startup)."""
+    try:
+        import cv2  # type: ignore
+    except Exception:  # pragma: no cover - Pillow/numpy fallbacks cover this
+        return None
+    return cv2
 
 from config import (
     FONTS_DIR,
@@ -267,8 +299,9 @@ def _score_candidate(path: Path) -> dict[str, float]:
     with Image.open(path) as img:
         arr = np.asarray(img.convert("RGB").resize((192, 108)), dtype=np.float32) / 255.0
     gray = arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114
-    if cv2 is not None:
-        lap = cv2.Laplacian(gray, cv2.CV_32F)
+    cv = _get_cv2()
+    if cv is not None:
+        lap = cv.Laplacian(gray, cv.CV_32F)
         sharpness = float(lap.var())
     else:
         gx = np.diff(gray, axis=1)
@@ -462,15 +495,14 @@ def capture_frame(project_id: str, time: float, clip_id: str | None = None) -> d
                 break
     remote_fallback_clip: dict[str, Any] | None = None
     if source is None and project.get("source_type") == "youtube":
-        # Analyze-first projects don't keep the full video around. Reuse an
-        # already-cached ±15 s preview section first, then try the progressive
-        # stream URL, and finally download the clip's preview section on demand.
+        # Analyze-first projects don't keep the full video around. Use the local
+        # 360p clip preview cache (generating it on demand when missing) so frame
+        # captures work offline from YouTube's streaming endpoints.
         from services.preview import (
             PREVIEW_BUFFER_SECONDS,
             PreviewError,
             cached_clip_preview,
             ensure_clip_preview,
-            resolve_preview_stream,
         )
 
         covering_clip = clip
@@ -485,41 +517,22 @@ def capture_frame(project_id: str, time: float, clip_id: str | None = None) -> d
                     covering_clip = candidate
                     break
         remote_fallback_clip = covering_clip
-        cached = cached_clip_preview(project, covering_clip) if covering_clip is not None else None
-        if cached is not None:
-            source, base_time = cached[0], cached[1]
-        else:
-            stream: dict[str, Any] | None = None
-            stream_error: Exception | None = None
-            try:
-                stream = resolve_preview_stream(project)
-            except Exception as exc:  # noqa: BLE001 - fall through to clip preview
-                stream_error = exc
-            url = stream.get("url") if stream else None
-            if isinstance(url, str) and url:
-                source = url
-                base_time = 0.0
-                headers = stream.get("headers") or {}
-                ua = headers.get("User-Agent") or headers.get("user-agent")
-                if ua:
-                    input_args.extend(["-user_agent", str(ua)])
-                referer = headers.get("Referer") or headers.get("referer")
-                if referer:
-                    input_args.extend(["-referer", str(referer)])
-            elif covering_clip is not None:
-                try:
-                    source = ensure_clip_preview(project, covering_clip)
-                    base_time = max(0.0, float(covering_clip.get("start", 0.0)) - PREVIEW_BUFFER_SECONDS)
-                except PreviewError as exc:
-                    raise ThumbnailError(
-                        "The source video for this frame is not available yet. "
-                        f"Download the clip or use a local/uploaded video project ({exc})."
-                    ) from exc
+        if covering_clip is None:
+            raise ThumbnailError(
+                "Select a clip that covers this frame or download the clip section first."
+            )
+        try:
+            cached = cached_clip_preview(project, covering_clip)
+            if cached is not None:
+                source, base_time = cached[0], cached[1]
             else:
-                raise ThumbnailError(
-                    "The source video for this frame is not available yet. "
-                    f"Download the clip or use a local/uploaded video project ({stream_error or 'preview stream unavailable'})."
-                )
+                source = ensure_clip_preview(project, covering_clip)
+                base_time = max(0.0, float(covering_clip.get("start", 0.0)) - PREVIEW_BUFFER_SECONDS)
+        except PreviewError as exc:
+            raise ThumbnailError(
+                "The source video for this frame is not available yet. "
+                f"Download the clip or use a local/uploaded video project ({exc})."
+            ) from exc
     if source is None:
         raise ThumbnailError("No source video or downloaded clip section is available for this frame.")
     media_time = float(time) - base_time
@@ -540,9 +553,9 @@ def capture_frame(project_id: str, time: float, clip_id: str | None = None) -> d
             input_args=input_args,
         )
     except ThumbnailError:
-        # The remote stream grab can fail (expired token / partial format in a
-        # browser-unfriendly way); fall back to the buffered clip section file.
-        if isinstance(source, str) and remote_fallback_clip is not None:
+        # The cached preview can fail to decode (rare corrupt/partial file);
+        # regenerate the clip's 360p section once and retry.
+        if remote_fallback_clip is not None and isinstance(source, Path):
             from services.preview import PREVIEW_BUFFER_SECONDS, ensure_clip_preview
 
             fallback_path = ensure_clip_preview(project, remote_fallback_clip)
@@ -797,10 +810,11 @@ def _ellipse_cutout(image: Image.Image) -> Image.Image:
 
 
 def _opencv_cutout(image: Image.Image) -> Image.Image:
-    if cv2 is None:
+    cv = _get_cv2()
+    if cv is None:
         return _ellipse_cutout(image)
     rgb = np.asarray(image.convert("RGB"))
-    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    bgr = cv.cvtColor(rgb, cv.COLOR_RGB2BGR)
     height, width = bgr.shape[:2]
     mask = np.zeros((height, width), np.uint8)
     bgd_model = np.zeros((1, 65), np.float64)
@@ -812,12 +826,12 @@ def _opencv_cutout(image: Image.Image) -> Image.Image:
         max(1, int(height * 0.92)),
     )
     try:
-        cv2.grabCut(bgr, mask, rect, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_RECT)
-        alpha = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+        cv.grabCut(bgr, mask, rect, bgd_model, fgd_model, 5, cv.GC_INIT_WITH_RECT)
+        alpha = np.where((mask == cv.GC_FGD) | (mask == cv.GC_PR_FGD), 255, 0).astype(np.uint8)
         kernel = np.ones((5, 5), np.uint8)
-        alpha = cv2.morphologyEx(alpha, cv2.MORPH_OPEN, kernel)
-        alpha = cv2.morphologyEx(alpha, cv2.MORPH_CLOSE, kernel)
-        alpha = cv2.GaussianBlur(alpha, (7, 7), 0)
+        alpha = cv.morphologyEx(alpha, cv.MORPH_OPEN, kernel)
+        alpha = cv.morphologyEx(alpha, cv.MORPH_CLOSE, kernel)
+        alpha = cv.GaussianBlur(alpha, (7, 7), 0)
         if int(alpha.max()) < 20 or float((alpha > 127).mean()) < 0.01:
             return _ellipse_cutout(image)
     except Exception:
@@ -851,7 +865,7 @@ def make_cutout(project_id: str, asset: str) -> dict[str, Any]:
             result = None
     if result is None:
         result = _opencv_cutout(source)
-        method = "opencv-grabcut" if cv2 is not None else "ellipse"
+        method = "opencv-grabcut" if _get_cv2() is not None else "ellipse"
     result = _trim_transparent(result)
     dest = assets_dir(project_id) / "cutout" / f"cutout_{uuid.uuid4().hex[:12]}.png"
     dest.parent.mkdir(parents=True, exist_ok=True)

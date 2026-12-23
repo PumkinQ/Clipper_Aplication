@@ -14,7 +14,13 @@ from pydantic import BaseModel
 
 from config import EXPORTS_DIR
 from services.downloader import DownloadError, fetch_youtube_info
-from services.preview import PreviewError, ensure_clip_preview, proxy_preview_stream
+from services.preview import (
+    PreviewError,
+    ensure_clip_preview,
+    prefetch_clip_preview,
+    prefetch_next_clip,
+    proxy_preview_stream,
+)
 from services.ingest import (
     cleanup_failed_upload,
     run_download_sections,
@@ -373,7 +379,12 @@ def stream_project_preview(project_id: str, request: Request) -> Response:
 
 @router.api_route("/{project_id}/clips/{clip_id}/preview.mp4", methods=["GET", "HEAD"])
 def stream_clip_preview(project_id: str, clip_id: str, request: Request) -> Response:
-    """Serve an on-demand ±15 s buffered 480p section for one clip (fallback player source)."""
+    """Serve a cached 360p H.264/AAC section (±10 s buffer) for one clip.
+
+    Cache hits are returned immediately with HTTP Range support. On a miss the
+    section is downloaded/normalized in this worker thread while the next clip
+    is prefetched in the background.
+    """
     project = require_project(project_id)
     clip = next((c for c in (project.get("clips") or []) if str(c.get("id")) == clip_id), None)
     if clip is None:
@@ -387,7 +398,22 @@ def stream_clip_preview(project_id: str, clip_id: str, request: Request) -> Resp
         path = ensure_clip_preview(project, clip)
     except PreviewError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    # Kick off Clip N+1 as soon as Clip N is ready so the next click is instant.
+    prefetch_next_clip(project, clip)
     return stream_file_with_ranges(request, path, media_type=_media_type_for(path))
+
+
+@router.post("/{project_id}/clips/{clip_id}/prefetch-preview")
+def prefetch_clip_preview_endpoint(project_id: str, clip_id: str) -> dict[str, Any]:
+    """Queue a background 360p preview cache fill for one clip (non-blocking)."""
+    project = require_project(project_id)
+    clip = next((c for c in (project.get("clips") or []) if str(c.get("id")) == clip_id), None)
+    if clip is None:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    if video_path_for(project) is not None or project.get("source_type") != "youtube":
+        return {"queued": False, "cached": False}
+    queued = prefetch_clip_preview(project, clip)
+    return {"queued": queued, "cached": not queued}
 
 
 @router.get("/{project_id}/audio")
